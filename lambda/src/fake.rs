@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -29,9 +30,9 @@ struct State {
     instances: HashMap<Option<String>, Vec<(String, Fields)>>,
     volumes: HashMap<Option<String>, Vec<(String, Fields)>>,
     db_instances: HashMap<Option<String>, Vec<(String, Fields)>>,
-    functions: Vec<(String, Fields)>,
     function: HashMap<String, Fields>,
     failing: HashSet<&'static str>,
+    delays: HashMap<&'static str, Duration>,
     calls: HashMap<&'static str, usize>,
 }
 
@@ -70,6 +71,14 @@ impl FakeApi {
 
     pub fn fail(&self, api: &'static str) {
         self.state.lock().unwrap().failing.insert(api);
+    }
+
+    pub fn recover(&self, api: &'static str) {
+        self.state.lock().unwrap().failing.remove(api);
+    }
+
+    pub fn delay(&self, api: &'static str, delay: Duration) {
+        self.state.lock().unwrap().delays.insert(api, delay);
     }
 
     pub fn calls(&self, api: &'static str) -> usize {
@@ -135,17 +144,17 @@ impl MetricsApi for FakeApi {
             .unwrap_or_default())
     }
 
-    async fn list_functions(&self) -> Result<Vec<(String, Fields)>, Error> {
-        let state = self.call("list_functions")?;
-        Ok(state.functions.clone())
-    }
-
-    async fn get_function(&self, name: &str) -> Result<Fields, Error> {
-        let state = self.call("get_function")?;
-        state
-            .function
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("ResourceNotFoundException: {name}").into())
+    async fn get_function(&self, name: &str) -> Result<Option<Fields>, Error> {
+        let (delay, result) = {
+            let state = self.call("get_function")?;
+            (
+                state.delays.get("get_function").copied(),
+                state.function.get(name).cloned(),
+            )
+        };
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+        Ok(result)
     }
 }
