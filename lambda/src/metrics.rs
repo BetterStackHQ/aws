@@ -20,6 +20,9 @@ use crate::{Error, Fields};
 /// After a listing fails, or a lookup fails with an error that can pass, it is not retried for this
 /// long, to avoid a retry storm.
 const ERROR_TTL: Duration = Duration::from_secs(60);
+/// When this many lookups in a row fail with an error that can pass, the API throttles or does not
+/// answer, and the lookups of the invocation stop. Fewer are the errors of single functions.
+const TRANSIENT_ERRORS_IN_A_ROW: u32 = 3;
 /// Time budget per Firehose invocation for uncached Lambda `GetFunction` lookups.
 const FUNCTION_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
 
@@ -76,7 +79,10 @@ pub struct FunctionCache {
 
 struct FunctionEntry {
     properties: Fields,
+    /// The function is looked up again after this time.
     expires: Instant,
+    /// When the last lookup failed, `None` after a lookup that succeeded.
+    failed: Option<Instant>,
 }
 
 impl FunctionCache {
@@ -93,22 +99,33 @@ impl FunctionCache {
         self.entries.get(name).map(|entry| &entry.properties)
     }
 
+    fn failed(&self, name: &str) -> Option<Instant> {
+        self.entries.get(name)?.failed
+    }
+
     pub fn insert(&mut self, name: String, properties: Fields, expires: Instant) {
         self.entries.insert(
             name,
             FunctionEntry {
                 properties,
                 expires,
+                failed: None,
             },
         );
     }
 
+    /// Keeps the properties the function has, and sets when it is looked up again.
     fn record_error(&mut self, name: &str, expires: Instant) {
-        if let Some(entry) = self.entries.get_mut(name) {
-            entry.expires = expires;
-        } else {
-            self.insert(name.to_string(), Fields::new(), expires);
-        }
+        let entry = self
+            .entries
+            .entry(name.to_string())
+            .or_insert_with(|| FunctionEntry {
+                properties: Fields::new(),
+                expires,
+                failed: None,
+            });
+        entry.expires = expires;
+        entry.failed = Some(Instant::now());
     }
 }
 
@@ -354,14 +371,20 @@ impl MetricsEnrichment {
     }
 
     /// Looks up every function that is not cached or has expired, one at a time, until the lookup
-    /// budget of the invocation runs out. The functions left keep what the cache has, and a later
-    /// invocation looks them up.
+    /// budget of the invocation runs out or `TRANSIENT_ERRORS_IN_A_ROW` lookups in a row fail with
+    /// an error that can pass. The functions left keep what the cache has, and a later invocation
+    /// looks them up.
     pub async fn prefetch_functions(&mut self, api: &impl MetricsApi, names: &[String]) {
+        let mut due: Vec<&String> = names
+            .iter()
+            .filter(|name| !self.functions.fresh(name))
+            .collect();
+        // A function whose last lookup failed waits for the others, the latest failure last. A
+        // function that keeps failing then moves behind the ones that can answer.
+        due.sort_by_key(|name| self.functions.failed(name));
         let deadline = Instant::now() + self.function_lookup_budget;
-        for name in names {
-            if self.functions.fresh(name) {
-                continue;
-            }
+        let mut transient_in_a_row = 0;
+        for name in due {
             if Instant::now() >= deadline {
                 self.config
                     .log("Lookup budget reached, the other functions wait for a later invocation");
@@ -389,8 +412,19 @@ impl MetricsEnrichment {
                     };
                     self.functions
                         .record_error(name, Instant::now() + retry_after);
+                    if e.transient {
+                        transient_in_a_row += 1;
+                        // More lookups would fail the same way, and the batch would wait for them
+                        if transient_in_a_row == TRANSIENT_ERRORS_IN_A_ROW {
+                            self.config
+                                .log("The other functions wait for a later invocation");
+                            return;
+                        }
+                        continue;
+                    }
                 }
             }
+            transient_in_a_row = 0;
         }
     }
 }
@@ -636,6 +670,14 @@ mod tests {
         enrichment.properties_for_metric(api, record).await
     }
 
+    /// Moves every time the function cache holds into the past, as if `time` had passed.
+    fn pass(enrichment: &mut MetricsEnrichment, time: Duration) {
+        for entry in enrichment.functions.entries.values_mut() {
+            entry.expires -= time;
+            entry.failed = entry.failed.map(|failed| failed - time);
+        }
+    }
+
     #[tokio::test]
     async fn fetches_and_caches_function_properties_on_demand() {
         let api = FakeApi::default();
@@ -710,6 +752,136 @@ mod tests {
             Some(fields(&[("Runtime", "provided.al2023")]))
         );
         assert_eq!(api.calls("get_function"), 2);
+    }
+
+    #[tokio::test]
+    async fn stops_the_function_lookups_of_an_invocation_after_three_transient_errors_in_a_row() {
+        let api = FakeApi::default();
+        api.fail("get_function");
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let names = ["fn-1", "fn-2", "fn-3", "fn-4"].map(String::from);
+
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 3);
+    }
+
+    #[tokio::test]
+    async fn goes_on_with_the_function_lookups_while_some_of_them_get_an_answer() {
+        let api = FakeApi::default();
+        let names = [
+            "broken-1",
+            "broken-2",
+            "healthy-1",
+            "broken-3",
+            "broken-4",
+            "healthy-2",
+        ]
+        .map(String::from);
+        for name in names.iter().filter(|name| name.starts_with("broken")) {
+            api.fail_function(name);
+        }
+        api.function("healthy-1", fields(&[("Runtime", "nodejs22.x")]));
+        api.function("healthy-2", fields(&[("Runtime", "python3.13")]));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 6);
+        assert_eq!(
+            enrichment.functions.properties("healthy-1"),
+            Some(&fields(&[("Runtime", "nodejs22.x")]))
+        );
+        assert_eq!(
+            enrichment.functions.properties("healthy-2"),
+            Some(&fields(&[("Runtime", "python3.13")]))
+        );
+    }
+
+    #[tokio::test]
+    async fn goes_on_with_the_function_lookups_after_errors_that_stay() {
+        let api = FakeApi::default();
+        api.deny_function_lookups();
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let names = ["fn-1", "fn-2", "fn-3", "fn-4"].map(String::from);
+
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 4);
+    }
+
+    #[tokio::test]
+    async fn counts_the_transient_errors_from_zero_after_an_error_that_stays() {
+        let api = FakeApi::default();
+        let names = [
+            "broken-1", "broken-2", "denied", "broken-3", "broken-4", "healthy",
+        ]
+        .map(String::from);
+        for name in names.iter().filter(|name| name.starts_with("broken")) {
+            api.fail_function(name);
+        }
+        api.deny_function("denied");
+        api.function("healthy", fields(&[("Runtime", "nodejs22.x")]));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 6);
+        assert_eq!(
+            enrichment.functions.properties("healthy"),
+            Some(&fields(&[("Runtime", "nodejs22.x")]))
+        );
+    }
+
+    #[tokio::test]
+    async fn looks_up_a_function_that_never_failed_before_the_ones_whose_last_lookup_failed() {
+        let api = FakeApi::default();
+        let names = ["broken-1", "broken-2", "broken-3", "healthy"].map(String::from);
+        for name in &names[..3] {
+            api.fail_function(name);
+        }
+        api.function("healthy", fields(&[("Runtime", "nodejs22.x")]));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+
+        // The first invocation stops before `healthy`
+        enrichment.prefetch_functions(&api, &names).await;
+        pass(&mut enrichment, Duration::from_secs(61));
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 7);
+        assert_eq!(
+            enrichment.functions.properties("healthy"),
+            Some(&fields(&[("Runtime", "nodejs22.x")]))
+        );
+    }
+
+    #[tokio::test]
+    async fn looks_up_the_function_with_the_latest_failure_last() {
+        let api = FakeApi::default();
+        api.function("recovered", fields(&[("Runtime", "nodejs22.x")]));
+        api.fail("get_function");
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let names = ["broken-1", "broken-2", "broken-3", "recovered"].map(String::from);
+        // The lookup of `recovered` fails first, the lookups of the three others a second later
+        enrichment.prefetch_functions(&api, &names[3..]).await;
+        pass(&mut enrichment, Duration::from_secs(1));
+        enrichment.prefetch_functions(&api, &names[..3]).await;
+        pass(&mut enrichment, Duration::from_secs(61));
+        assert_eq!(api.calls("get_function"), 4);
+        api.recover("get_function");
+        for name in &names[..3] {
+            api.fail_function(name);
+        }
+
+        // `recovered` has the oldest failure, so it is looked up before the three others stop
+        // the lookups
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 8);
+        assert_eq!(
+            enrichment.functions.properties("recovered"),
+            Some(&fields(&[("Runtime", "nodejs22.x")]))
+        );
     }
 
     #[tokio::test]

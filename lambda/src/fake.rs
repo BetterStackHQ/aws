@@ -18,7 +18,8 @@ pub fn fields(pairs: &[(&str, &str)]) -> Fields {
 }
 
 /// Every API answers empty until a test sets a response. `fail` makes one return an error that can
-/// pass, and `deny_function_lookups` makes `get_function` return an error that stays.
+/// pass, `fail_function` does that for one function, and `deny_function_lookups` makes
+/// `get_function` return an error that stays, as `deny_function` does for one function.
 #[derive(Default)]
 pub struct FakeApi {
     state: Mutex<State>,
@@ -33,6 +34,8 @@ struct State {
     db_instances: HashMap<Option<String>, Vec<(String, Fields)>>,
     function: HashMap<String, Fields>,
     failing: HashSet<&'static str>,
+    failing_functions: HashSet<String>,
+    denied_functions: HashSet<String>,
     function_lookups_denied: bool,
     delays: HashMap<&'static str, Duration>,
     calls: HashMap<&'static str, usize>,
@@ -73,6 +76,22 @@ impl FakeApi {
 
     pub fn fail(&self, api: &'static str) {
         self.state.lock().unwrap().failing.insert(api);
+    }
+
+    pub fn fail_function(&self, name: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .failing_functions
+            .insert(name.to_string());
+    }
+
+    pub fn deny_function(&self, name: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .denied_functions
+            .insert(name.to_string());
     }
 
     pub fn deny_function_lookups(&self) {
@@ -156,10 +175,16 @@ impl MetricsApi for FakeApi {
                 error,
                 transient: true,
             })?;
-            if state.function_lookups_denied {
+            if state.function_lookups_denied || state.denied_functions.contains(name) {
                 return Err(LookupError {
                     error: "AccessDeniedException".into(),
                     transient: false,
+                });
+            }
+            if state.failing_functions.contains(name) {
+                return Err(LookupError {
+                    error: format!("get_function failed for {name}").into(),
+                    transient: true,
                 });
             }
             (
