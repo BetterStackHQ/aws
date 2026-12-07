@@ -70,14 +70,16 @@ struct FunctionEntry {
 }
 
 impl FunctionCache {
-    pub fn get(&self, name: &str) -> Option<&Fields> {
+    /// Whether the function is cached and has not expired.
+    fn fresh(&self, name: &str) -> bool {
         self.entries
             .get(name)
-            .filter(|entry| entry.expires > Instant::now())
-            .map(|entry| &entry.properties)
+            .is_some_and(|entry| entry.expires > Instant::now())
     }
 
-    pub fn stale(&self, name: &str) -> Option<&Fields> {
+    /// The cached properties of a function, also after they expired: its metrics keep them while a
+    /// refresh waits or fails.
+    fn properties(&self, name: &str) -> Option<&Fields> {
         self.entries.get(name).map(|entry| &entry.properties)
     }
 
@@ -91,13 +93,11 @@ impl FunctionCache {
         );
     }
 
-    pub fn record_error(&mut self, name: &str, expires: Instant) -> Fields {
+    fn record_error(&mut self, name: &str, expires: Instant) {
         if let Some(entry) = self.entries.get_mut(name) {
             entry.expires = expires;
-            entry.properties.clone()
         } else {
             self.insert(name.to_string(), Fields::new(), expires);
-            Fields::new()
         }
     }
 }
@@ -143,6 +143,19 @@ impl MetricsEnrichment {
             .map(|record| self.decode(record))
             .collect();
 
+        // The function lookups can take seconds. They run before the tag lookups, so that a tag
+        // that expires meanwhile is fetched again.
+        let functions = unique(decoded.iter().flat_map(|d| {
+            match d {
+                Decoded::Enrich { metrics, .. } => metrics
+                    .iter()
+                    .map(|(metric, _)| function_name(metric))
+                    .collect(),
+                Decoded::Done(_) => Vec::new(),
+            }
+        }));
+        self.prefetch_functions(api, &functions).await;
+
         let arns = unique(decoded.iter().flat_map(|d| match d {
             Decoded::Enrich { metrics, .. } => metrics.iter().map(|(_, arn)| arn.clone()).collect(),
             Decoded::Done(_) => Vec::new(),
@@ -151,7 +164,6 @@ impl MetricsEnrichment {
             .log(format!("Fetching tags for {} unique ARNs", arns.len()));
         self.tags.prefetch(api, &arns, &self.config).await;
 
-        let lookup_deadline = Instant::now() + self.function_lookup_budget;
         let mut records = Vec::with_capacity(decoded.len());
         for d in decoded {
             records.push(match d {
@@ -159,13 +171,7 @@ impl MetricsEnrichment {
                 Decoded::Enrich { record, metrics } => {
                     let mut lines = String::new();
                     for (mut metric, arn) in metrics {
-                        self.enrich_record_until(
-                            api,
-                            &mut metric,
-                            arn.as_deref(),
-                            Some(lookup_deadline),
-                        )
-                        .await;
+                        self.enrich_record(api, &mut metric, arn.as_deref()).await;
                         lines.push_str(&Value::Object(metric).to_string());
                         lines.push('\n');
                     }
@@ -219,19 +225,9 @@ impl MetricsEnrichment {
         metric: &mut Fields,
         arn: Option<&str>,
     ) {
-        self.enrich_record_until(api, metric, arn, None).await;
-    }
-
-    async fn enrich_record_until(
-        &mut self,
-        api: &impl MetricsApi,
-        metric: &mut Fields,
-        arn: Option<&str>,
-        lookup_deadline: Option<Instant>,
-    ) {
         add_tags(metric, self.tags.get(arn));
         if let Some(properties) = self
-            .properties_for_metric_until(api, metric, lookup_deadline)
+            .properties_for_metric(api, metric)
             .await
             .filter(|p| !p.is_empty())
         {
@@ -243,15 +239,6 @@ impl MetricsEnrichment {
         &mut self,
         api: &impl MetricsApi,
         metric: &Fields,
-    ) -> Option<Fields> {
-        self.properties_for_metric_until(api, metric, None).await
-    }
-
-    async fn properties_for_metric_until(
-        &mut self,
-        api: &impl MetricsApi,
-        metric: &Fields,
-        lookup_deadline: Option<Instant>,
     ) -> Option<Fields> {
         let namespace = metric
             .get("namespace")
@@ -283,10 +270,8 @@ impl MetricsEnrichment {
                 self.backfill_db_instance(api, &id).await;
                 self.db_instances.items.get(&id).cloned()
             }
-            "AWS/Lambda" => {
-                let name = dimension("FunctionName")?;
-                Some(self.function_properties(api, &name, lookup_deadline).await)
-            }
+            // Fetched before the records are enriched, see `prefetch_functions`
+            "AWS/Lambda" => self.functions.properties(&function_name(metric)?).cloned(),
             _ => None,
         }
     }
@@ -358,48 +343,50 @@ impl MetricsEnrichment {
         .await;
     }
 
-    pub async fn function_properties(
-        &mut self,
-        api: &impl MetricsApi,
-        name: &str,
-        lookup_deadline: Option<Instant>,
-    ) -> Fields {
-        if let Some(properties) = self.functions.get(name) {
-            return properties.clone();
-        }
-        if lookup_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            self.config.log(format!(
-                "Skipping Lambda function lookup for {name}: invocation budget reached"
-            ));
-            return self.functions.stale(name).cloned().unwrap_or_default();
-        }
-        self.config
-            .log(format!("Fetching Lambda function properties for {name}"));
-        match api.get_function(name).await {
-            Ok(Some(properties)) => {
-                self.functions.insert(
-                    name.to_string(),
-                    properties.clone(),
-                    Instant::now() + self.config.cache_ttl,
-                );
-                properties
+    /// Looks up every function that is not cached or has expired, one at a time, until the lookup
+    /// budget of the invocation runs out. The functions left keep what the cache has, and a later
+    /// invocation looks them up.
+    pub async fn prefetch_functions(&mut self, api: &impl MetricsApi, names: &[String]) {
+        let deadline = Instant::now() + self.function_lookup_budget;
+        for name in names {
+            if self.functions.fresh(name) {
+                continue;
             }
-            Ok(None) => {
-                self.functions.insert(
-                    name.to_string(),
-                    Fields::new(),
-                    Instant::now() + self.config.cache_ttl,
-                );
-                Fields::new()
-            }
-            Err(e) => {
+            if Instant::now() >= deadline {
                 self.config
-                    .log(format!("Error fetching Lambda function {name}: {e}"));
-                self.functions
-                    .record_error(name, Instant::now() + ERROR_TTL)
+                    .log("Lookup budget reached, the other functions wait for a later invocation");
+                return;
+            }
+            self.config
+                .log(format!("Fetching Lambda function properties for {name}"));
+            match api.get_function(name).await {
+                // A function that does not exist is cached empty
+                Ok(properties) => self.functions.insert(
+                    name.clone(),
+                    properties.unwrap_or_default(),
+                    Instant::now() + self.config.cache_ttl,
+                ),
+                Err(e) => {
+                    self.config
+                        .log(format!("Error fetching Lambda function {name}: {e}"));
+                    self.functions
+                        .record_error(name, Instant::now() + ERROR_TTL);
+                }
             }
         }
     }
+}
+
+/// The function an `AWS/Lambda` metric measures. A metric of the whole account has none.
+fn function_name(metric: &Fields) -> Option<String> {
+    if metric.get("namespace").and_then(Value::as_str) != Some("AWS/Lambda") {
+        return None;
+    }
+    metric
+        .get("dimensions")?
+        .get("FunctionName")?
+        .as_str()
+        .map(String::from)
 }
 
 /// Replaces the cache with a fresh listing, unless it is still fresh. On error the old entries stay.
@@ -619,6 +606,18 @@ mod tests {
         assert_eq!(api.calls("describe_instances"), 0);
     }
 
+    /// Prefetches the function of the metric as `handle` does, then returns the properties the
+    /// metric gets.
+    async fn function_properties(
+        enrichment: &mut MetricsEnrichment,
+        api: &FakeApi,
+        record: &Fields,
+    ) -> Option<Fields> {
+        let names = unique([function_name(record)]);
+        enrichment.prefetch_functions(api, &names).await;
+        enrichment.properties_for_metric(api, record).await
+    }
+
     #[tokio::test]
     async fn fetches_and_caches_function_properties_on_demand() {
         let api = FakeApi::default();
@@ -628,8 +627,8 @@ mod tests {
             json!({ "namespace": "AWS/Lambda", "dimensions": { "FunctionName": "my-function" } }),
         );
 
-        let first = enrichment.properties_for_metric(&api, &record).await;
-        let second = enrichment.properties_for_metric(&api, &record).await;
+        let first = function_properties(&mut enrichment, &api, &record).await;
+        let second = function_properties(&mut enrichment, &api, &record).await;
 
         assert_eq!(first, Some(fields(&[("Runtime", "provided.al2023")])));
         assert_eq!(second, Some(fields(&[("Runtime", "provided.al2023")])));
@@ -646,15 +645,11 @@ mod tests {
             fields(&[("Runtime", "ruby3.3")]),
             Instant::now() - Duration::from_secs(1),
         );
+        let record = metric(
+            json!({ "namespace": "AWS/Lambda", "dimensions": { "FunctionName": "my-function" } }),
+        );
 
-        let properties = enrichment
-            .properties_for_metric(
-                &api,
-                &metric(
-                    json!({ "namespace": "AWS/Lambda", "dimensions": { "FunctionName": "my-function" } }),
-                ),
-            )
-            .await;
+        let properties = function_properties(&mut enrichment, &api, &record).await;
 
         assert_eq!(properties, Some(fields(&[("Runtime", "provided.al2023")])));
         assert_eq!(api.calls("get_function"), 1);
@@ -671,7 +666,7 @@ mod tests {
         );
 
         assert_eq!(
-            enrichment.properties_for_metric(&api, &record).await,
+            function_properties(&mut enrichment, &api, &record).await,
             Some(Fields::new())
         );
         let left = enrichment.functions.entries["my-function"].expires - Instant::now();
@@ -681,7 +676,7 @@ mod tests {
         );
 
         assert_eq!(
-            enrichment.properties_for_metric(&api, &record).await,
+            function_properties(&mut enrichment, &api, &record).await,
             Some(Fields::new())
         );
         assert_eq!(api.calls("get_function"), 1);
@@ -693,7 +688,7 @@ mod tests {
         );
         api.recover("get_function");
         assert_eq!(
-            enrichment.properties_for_metric(&api, &record).await,
+            function_properties(&mut enrichment, &api, &record).await,
             Some(fields(&[("Runtime", "provided.al2023")]))
         );
         assert_eq!(api.calls("get_function"), 2);
@@ -715,7 +710,7 @@ mod tests {
         );
 
         assert_eq!(
-            enrichment.properties_for_metric(&api, &record).await,
+            function_properties(&mut enrichment, &api, &record).await,
             Some(fields(&[("Runtime", "provided.al2023")]))
         );
         let left = enrichment.functions.entries["my-function"].expires - Instant::now();
@@ -724,7 +719,7 @@ mod tests {
             "{left:?}"
         );
         assert_eq!(
-            enrichment.properties_for_metric(&api, &record).await,
+            function_properties(&mut enrichment, &api, &record).await,
             Some(fields(&[("Runtime", "provided.al2023")]))
         );
         assert_eq!(api.calls("get_function"), 1);
@@ -736,7 +731,7 @@ mod tests {
         );
         api.recover("get_function");
         assert_eq!(
-            enrichment.properties_for_metric(&api, &record).await,
+            function_properties(&mut enrichment, &api, &record).await,
             Some(fields(&[("Runtime", "nodejs22.x")]))
         );
         assert_eq!(api.calls("get_function"), 2);
@@ -754,7 +749,9 @@ mod tests {
         let mut payload = metric(
             json!({ "namespace": "AWS/Lambda", "dimensions": { "FunctionName": "deleted-fn" } }),
         );
+        let names = ["deleted-fn".to_string()];
 
+        enrichment.prefetch_functions(&api, &names).await;
         enrichment.enrich_record(&api, &mut payload, None).await;
 
         assert!(!payload.contains_key("properties"));
@@ -763,7 +760,7 @@ mod tests {
             left > Duration::from_secs(595) && left <= Duration::from_secs(600),
             "{left:?}"
         );
-        enrichment.enrich_record(&api, &mut payload, None).await;
+        enrichment.prefetch_functions(&api, &names).await;
         assert_eq!(api.calls("get_function"), 1);
     }
 
@@ -771,13 +768,24 @@ mod tests {
     async fn skips_lambda_lookup_without_function_name_dimension() {
         let api = FakeApi::default();
         let mut enrichment = MetricsEnrichment::new(test_config());
+        let record = metric(json!({ "namespace": "AWS/Lambda", "dimensions": {} }));
 
-        let properties = enrichment
-            .properties_for_metric(
-                &api,
-                &metric(json!({ "namespace": "AWS/Lambda", "dimensions": {} })),
-            )
-            .await;
+        let properties = function_properties(&mut enrichment, &api, &record).await;
+
+        assert_eq!(properties, None);
+        assert_eq!(api.calls("get_function"), 0);
+    }
+
+    #[tokio::test]
+    async fn skips_lambda_lookup_for_a_metric_of_another_namespace() {
+        let api = FakeApi::default();
+        api.function("my-function", fields(&[("Runtime", "provided.al2023")]));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let record = metric(
+            json!({ "namespace": "Custom/App", "dimensions": { "FunctionName": "my-function" } }),
+        );
+
+        let properties = function_properties(&mut enrichment, &api, &record).await;
 
         assert_eq!(properties, None);
         assert_eq!(api.calls("get_function"), 0);
@@ -837,7 +845,7 @@ mod tests {
                 "\n"
             )
         );
-        assert!(enrichment.functions.get("fn-3").is_none());
+        assert_eq!(enrichment.functions.properties("fn-3"), None);
 
         api.delay("get_function", Duration::ZERO);
         let retry_event = Event {
@@ -854,6 +862,47 @@ mod tests {
             String::from_utf8(BASE64.decode(&retry_response.records[0].data).unwrap()).unwrap(),
             concat!(
                 r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"fn-3"},"tags":{"Team":"core"},"team":"core","properties":{"Runtime":"python3.13"}}"#,
+                "\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_the_tags_that_expire_during_the_function_lookups() {
+        let api = FakeApi::default();
+        api.tags(
+            "arn:aws:sqs:us-east-1:123456789012:jobs",
+            &[("Team", "payments")],
+        );
+        api.function("fn-1", fields(&[("Runtime", "provided.al2023")]));
+        api.delay("get_function", Duration::from_millis(100));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        enrichment.tags.insert(
+            "arn:aws:sqs:us-east-1:123456789012:jobs".to_string(),
+            fields(&[("Team", "payments")]),
+            Instant::now() + Duration::from_millis(50),
+        );
+        let lines = concat!(
+            r#"{"namespace":"AWS/SQS","metric_name":"NumberOfMessagesSent","dimensions":{"QueueName":"jobs"}}"#,
+            "\n",
+            r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"fn-1"}}"#,
+            "\n"
+        );
+        let event = Event {
+            records: vec![InputRecord {
+                record_id: "1".to_string(),
+                data: BASE64.encode(lines),
+            }],
+        };
+
+        let response = enrichment.handle(&api, event).await;
+
+        assert_eq!(
+            String::from_utf8(BASE64.decode(&response.records[0].data).unwrap()).unwrap(),
+            concat!(
+                r#"{"namespace":"AWS/SQS","metric_name":"NumberOfMessagesSent","dimensions":{"QueueName":"jobs"},"tags":{"Team":"payments"},"team":"payments"}"#,
+                "\n",
+                r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"fn-1"},"properties":{"Runtime":"provided.al2023"}}"#,
                 "\n"
             )
         );
