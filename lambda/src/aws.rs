@@ -1,7 +1,10 @@
 //! The AWS SDK behind `TagApi` and `MetricsApi`, and the properties kept for each resource type.
 
+use std::time::Duration;
+
 use aws_config::SdkConfig;
 use aws_sdk_ec2::types::{Filter, Instance, Volume};
+use aws_sdk_lambda::config::timeout::TimeoutConfig;
 use aws_sdk_lambda::error::SdkError;
 use aws_sdk_lambda::operation::get_function::GetFunctionError;
 use aws_sdk_lambda::types::FunctionConfiguration;
@@ -55,6 +58,10 @@ impl TagApi for Tagging {
     }
 }
 
+/// A `GetFunction` call that takes longer has failed, its retries included. The lookup budget of an
+/// invocation is checked only between calls, so this is what stops a call that stalls.
+const GET_FUNCTION_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Clients {
     tagging: Tagging,
     ec2: aws_sdk_ec2::Client,
@@ -64,11 +71,18 @@ pub struct Clients {
 
 impl Clients {
     pub fn new(sdk: &SdkConfig) -> Self {
+        let lambda = aws_sdk_lambda::config::Builder::from(sdk)
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .operation_timeout(GET_FUNCTION_TIMEOUT)
+                    .build(),
+            )
+            .build();
         Self {
             tagging: Tagging::new(sdk),
             ec2: aws_sdk_ec2::Client::new(sdk),
             rds: aws_sdk_rds::Client::new(sdk),
-            lambda: aws_sdk_lambda::Client::new(sdk),
+            lambda: aws_sdk_lambda::Client::from_conf(lambda),
         }
     }
 }
@@ -275,6 +289,7 @@ pub fn lambda_function_properties(function: &FunctionConfiguration) -> Fields {
 
 #[cfg(test)]
 mod tests {
+    use aws_config::BehaviorVersion;
     use aws_sdk_ec2::types::{
         ArchitectureValues, InstanceLifecycleType, InstanceType, Placement, VolumeType,
     };
@@ -381,6 +396,18 @@ mod tests {
             json(lambda_function_properties(&function)),
             r#"{"Runtime":"ruby3.2","MemorySize":512,"Timeout":30,"Architecture":"arm64","PackageType":"Zip"}"#
         );
+    }
+
+    #[test]
+    fn sets_the_timeout_of_a_get_function_call_to_ten_seconds() {
+        let sdk = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .build();
+
+        let clients = Clients::new(&sdk);
+
+        let timeouts = clients.lambda.config().timeout_config().unwrap();
+        assert_eq!(timeouts.operation_timeout(), Some(Duration::from_secs(10)));
     }
 
     fn response(status: u16) -> HttpResponse {
