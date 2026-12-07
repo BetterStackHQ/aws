@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -397,7 +398,7 @@ impl MetricsEnrichment {
                 Ok(properties) => self.functions.insert(
                     name.clone(),
                     properties.unwrap_or_default(),
-                    Instant::now() + self.config.cache_ttl,
+                    Instant::now() + spread(self.config.cache_ttl, name),
                 ),
                 Err(e) => {
                     self.config.log(format!(
@@ -408,7 +409,7 @@ impl MetricsEnrichment {
                     let retry_after = if e.transient {
                         ERROR_TTL
                     } else {
-                        self.config.cache_ttl.max(ERROR_TTL)
+                        spread(self.config.cache_ttl.max(ERROR_TTL), name)
                     };
                     self.functions
                         .record_error(name, Instant::now() + retry_after);
@@ -427,6 +428,15 @@ impl MetricsEnrichment {
             transient_in_a_row = 0;
         }
     }
+}
+
+/// The cache TTL of one function: `ttl` plus up to a fifth of it, by a hash of the name. Functions
+/// cached in the same invocation then expire at different times, so one later invocation does not
+/// look all of them up again.
+fn spread(ttl: Duration, name: &str) -> Duration {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    ttl + ttl.mul_f64((hasher.finish() % 1000) as f64 / 5000.0)
 }
 
 /// The function an `AWS/Lambda` metric measures. A metric of the whole account has none.
@@ -897,7 +907,7 @@ mod tests {
         assert_eq!(api.calls("get_function"), 1);
         let left = enrichment.functions.entries["my-function"].expires - Instant::now();
         assert!(
-            left > Duration::from_secs(595) && left <= Duration::from_secs(600),
+            left > Duration::from_secs(595) && left <= Duration::from_secs(720),
             "{left:?}"
         );
     }
@@ -917,7 +927,7 @@ mod tests {
         assert_eq!(api.calls("get_function"), 1);
         let left = enrichment.functions.entries["my-function"].expires - Instant::now();
         assert!(
-            left > Duration::from_secs(55) && left <= Duration::from_secs(60),
+            left > Duration::from_secs(55) && left <= Duration::from_secs(72),
             "{left:?}"
         );
     }
@@ -985,11 +995,72 @@ mod tests {
         assert!(!payload.contains_key("properties"));
         let left = enrichment.functions.entries["deleted-fn"].expires - Instant::now();
         assert!(
-            left > Duration::from_secs(595) && left <= Duration::from_secs(600),
+            left > Duration::from_secs(595) && left <= Duration::from_secs(720),
             "{left:?}"
         );
         enrichment.prefetch_functions(&api, &names).await;
         assert_eq!(api.calls("get_function"), 1);
+    }
+
+    #[tokio::test]
+    async fn caches_function_properties_for_the_cache_ttl_and_up_to_a_fifth_more() {
+        let api = FakeApi::default();
+        api.function("my-function", fields(&[("Runtime", "provided.al2023")]));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+
+        enrichment
+            .prefetch_functions(&api, &["my-function".to_string()])
+            .await;
+
+        let left = enrichment.functions.entries["my-function"].expires - Instant::now();
+        assert!(
+            left > Duration::from_secs(595) && left <= Duration::from_secs(720),
+            "{left:?}"
+        );
+    }
+
+    #[test]
+    fn spreads_the_cache_ttl_of_functions_over_a_fifth_of_it() {
+        let ttl = Duration::from_secs(600);
+
+        let ttls: Vec<Duration> = (1..=1000)
+            .map(|n| spread(ttl, &format!("fn-{n}")))
+            .collect();
+
+        let shortest = *ttls.iter().min().unwrap();
+        let longest = *ttls.iter().max().unwrap();
+        assert!(
+            shortest >= ttl && shortest < Duration::from_secs(610),
+            "{shortest:?}"
+        );
+        assert!(
+            longest > Duration::from_secs(710) && longest < Duration::from_secs(720),
+            "{longest:?}"
+        );
+        assert_eq!(spread(ttl, "fn-1"), ttls[0]);
+    }
+
+    #[tokio::test]
+    async fn does_not_let_the_functions_of_an_invocation_expire_together() {
+        let names: Vec<String> = (1..=100).map(|n| format!("fn-{n}")).collect();
+        let found = FakeApi::default();
+        for name in &names {
+            found.function(name, fields(&[("Runtime", "provided.al2023")]));
+        }
+        let missing = FakeApi::default();
+        let denied = FakeApi::default();
+        denied.deny_function_lookups();
+
+        for api in [found, missing, denied] {
+            let mut enrichment = MetricsEnrichment::new(test_config());
+
+            enrichment.prefetch_functions(&api, &names).await;
+
+            assert_eq!(api.calls("get_function"), 100);
+            let expiries = enrichment.functions.entries.values().map(|e| e.expires);
+            let apart = expiries.clone().max().unwrap() - expiries.min().unwrap();
+            assert!(apart > Duration::from_secs(100), "{apart:?}");
+        }
     }
 
     #[tokio::test]
