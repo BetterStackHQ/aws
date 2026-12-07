@@ -17,7 +17,8 @@ use crate::firehose::{Event, InputRecord, OutputRecord, Response};
 use crate::tags::{TagApi, TagCache, add_tags, unique};
 use crate::{Error, Fields};
 
-/// After a listing or lookup fails it is not retried for this long, to avoid a retry storm.
+/// After a listing fails, or a lookup fails with an error that can pass, it is not retried for this
+/// long, to avoid a retry storm.
 const ERROR_TTL: Duration = Duration::from_secs(60);
 /// Time budget per Firehose invocation for uncached Lambda `GetFunction` lookups.
 const FUNCTION_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
@@ -41,7 +42,16 @@ pub trait MetricsApi: TagApi {
     fn get_function(
         &self,
         name: &str,
-    ) -> impl Future<Output = Result<Option<Fields>, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<Fields>, LookupError>> + Send;
+}
+
+/// Why the lookup of a function failed.
+#[derive(Debug)]
+pub struct LookupError {
+    pub error: Error,
+    /// Throttling, a server fault and no answer can pass. Any other error, such as a denied
+    /// permission, stays until someone changes the account.
+    pub transient: bool,
 }
 
 /// Properties by resource id. A failed one-off lookup caches empty properties, so it is not repeated.
@@ -367,10 +377,18 @@ impl MetricsEnrichment {
                     Instant::now() + self.config.cache_ttl,
                 ),
                 Err(e) => {
-                    self.config
-                        .log(format!("Error fetching Lambda function {name}: {e}"));
+                    self.config.log(format!(
+                        "Error fetching Lambda function {name}: {}",
+                        e.error
+                    ));
+                    // An error that stays must not cost a call per function every minute
+                    let retry_after = if e.transient {
+                        ERROR_TTL
+                    } else {
+                        self.config.cache_ttl.max(ERROR_TTL)
+                    };
                     self.functions
-                        .record_error(name, Instant::now() + ERROR_TTL);
+                        .record_error(name, Instant::now() + retry_after);
                 }
             }
         }
@@ -692,6 +710,44 @@ mod tests {
             Some(fields(&[("Runtime", "provided.al2023")]))
         );
         assert_eq!(api.calls("get_function"), 2);
+    }
+
+    #[tokio::test]
+    async fn does_not_repeat_a_denied_function_lookup_before_the_cache_ttl() {
+        let api = FakeApi::default();
+        api.deny_function_lookups();
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let names = ["my-function".to_string()];
+
+        enrichment.prefetch_functions(&api, &names).await;
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 1);
+        let left = enrichment.functions.entries["my-function"].expires - Instant::now();
+        assert!(
+            left > Duration::from_secs(595) && left <= Duration::from_secs(600),
+            "{left:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn waits_a_minute_after_a_denied_function_lookup_when_the_cache_ttl_is_shorter() {
+        let api = FakeApi::default();
+        api.deny_function_lookups();
+        let mut config = test_config();
+        config.cache_ttl = Duration::ZERO;
+        let mut enrichment = MetricsEnrichment::new(config);
+        let names = ["my-function".to_string()];
+
+        enrichment.prefetch_functions(&api, &names).await;
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 1);
+        let left = enrichment.functions.entries["my-function"].expires - Instant::now();
+        assert!(
+            left > Duration::from_secs(55) && left <= Duration::from_secs(60),
+            "{left:?}"
+        );
     }
 
     #[tokio::test]

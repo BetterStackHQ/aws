@@ -2,11 +2,13 @@
 
 use aws_config::SdkConfig;
 use aws_sdk_ec2::types::{Filter, Instance, Volume};
+use aws_sdk_lambda::error::SdkError;
+use aws_sdk_lambda::operation::get_function::GetFunctionError;
 use aws_sdk_lambda::types::FunctionConfiguration;
 use aws_sdk_rds::types::DbInstance;
 use serde_json::Value;
 
-use crate::metrics::MetricsApi;
+use crate::metrics::{LookupError, MetricsApi};
 use crate::tags::TagApi;
 use crate::{Error, Fields};
 
@@ -143,7 +145,7 @@ impl MetricsApi for Clients {
         Ok(db_instances)
     }
 
-    async fn get_function(&self, name: &str) -> Result<Option<Fields>, Error> {
+    async fn get_function(&self, name: &str) -> Result<Option<Fields>, LookupError> {
         match self.lambda.get_function().function_name(name).send().await {
             Ok(output) => Ok(Some(
                 output
@@ -158,8 +160,32 @@ impl MetricsApi for Clients {
             {
                 Ok(None)
             }
-            Err(err) => Err(sdk_error!(aws_sdk_lambda)(err)),
+            Err(err) => Err(LookupError {
+                transient: transient(&err),
+                error: sdk_error!(aws_sdk_lambda)(err),
+            }),
         }
+    }
+}
+
+/// Whether a failed `GetFunction` call can succeed when it is repeated soon.
+fn transient(err: &SdkError<GetFunctionError>) -> bool {
+    match err {
+        // A request that cannot be built fails the same way every time
+        SdkError::ConstructionFailure(_) => false,
+        SdkError::ServiceError(failure) => {
+            let status = failure.raw().status().as_u16();
+            match failure.err().meta().code() {
+                // AWS throttles with 429, and with 400 and a code such as ThrottlingException
+                Some(code) => {
+                    status == 408 || status == 429 || status >= 500 || code.contains("Throttl")
+                }
+                // The Lambda API names every error, so this answer is broken or not from the API
+                None => true,
+            }
+        }
+        // A timeout, no connection, or an answer that cannot be read
+        _ => true,
     }
 }
 
@@ -252,6 +278,8 @@ mod tests {
     use aws_sdk_ec2::types::{
         ArchitectureValues, InstanceLifecycleType, InstanceType, Placement, VolumeType,
     };
+    use aws_sdk_lambda::config::http::HttpResponse;
+    use aws_sdk_lambda::error::{ConnectorError, ErrorMetadata};
     use aws_sdk_lambda::types::{Architecture, PackageType, Runtime};
 
     use super::*;
@@ -353,5 +381,52 @@ mod tests {
             json(lambda_function_properties(&function)),
             r#"{"Runtime":"ruby3.2","MemorySize":512,"Timeout":30,"Architecture":"arm64","PackageType":"Zip"}"#
         );
+    }
+
+    fn response(status: u16) -> HttpResponse {
+        HttpResponse::new(status.try_into().unwrap(), "".into())
+    }
+
+    fn answer(status: u16, code: &str) -> SdkError<GetFunctionError> {
+        SdkError::service_error(
+            GetFunctionError::generic(ErrorMetadata::builder().code(code).build()),
+            response(status),
+        )
+    }
+
+    fn answer_without_code(status: u16) -> SdkError<GetFunctionError> {
+        SdkError::service_error(
+            GetFunctionError::unhandled("the body is not JSON"),
+            response(status),
+        )
+    }
+
+    #[test]
+    fn calls_an_error_transient_when_it_can_pass() {
+        assert!(transient(&answer(429, "TooManyRequestsException")));
+        assert!(transient(&answer(400, "ThrottlingException")));
+        assert!(transient(&answer(400, "Throttling")));
+        assert!(transient(&answer_without_code(200)));
+        assert!(transient(&answer_without_code(403)));
+        assert!(transient(&answer(408, "RequestTimeout")));
+        assert!(transient(&answer(500, "ServiceException")));
+        assert!(transient(&answer(503, "ServiceUnavailable")));
+        assert!(transient(&SdkError::timeout_error("no answer in time")));
+        assert!(transient(&SdkError::dispatch_failure(ConnectorError::io(
+            "connection reset".into()
+        ))));
+        assert!(transient(&SdkError::response_error(
+            "answer cut off",
+            response(200)
+        )));
+    }
+
+    #[test]
+    fn calls_an_error_lasting_when_a_repeated_call_fails_the_same_way() {
+        assert!(!transient(&answer(403, "AccessDeniedException")));
+        assert!(!transient(&answer(400, "InvalidParameterValueException")));
+        assert!(!transient(&SdkError::construction_failure(
+            "no function name"
+        )));
     }
 }

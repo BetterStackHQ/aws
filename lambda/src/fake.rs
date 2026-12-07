@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::metrics::MetricsApi;
+use crate::metrics::{LookupError, MetricsApi};
 use crate::tags::TagApi;
 use crate::{Error, Fields};
 
@@ -17,7 +17,8 @@ pub fn fields(pairs: &[(&str, &str)]) -> Fields {
         .collect()
 }
 
-/// Every API answers empty until a test sets a response; `fail` makes one return an error.
+/// Every API answers empty until a test sets a response. `fail` makes one return an error that can
+/// pass, and `deny_function_lookups` makes `get_function` return an error that stays.
 #[derive(Default)]
 pub struct FakeApi {
     state: Mutex<State>,
@@ -32,6 +33,7 @@ struct State {
     db_instances: HashMap<Option<String>, Vec<(String, Fields)>>,
     function: HashMap<String, Fields>,
     failing: HashSet<&'static str>,
+    function_lookups_denied: bool,
     delays: HashMap<&'static str, Duration>,
     calls: HashMap<&'static str, usize>,
 }
@@ -71,6 +73,10 @@ impl FakeApi {
 
     pub fn fail(&self, api: &'static str) {
         self.state.lock().unwrap().failing.insert(api);
+    }
+
+    pub fn deny_function_lookups(&self) {
+        self.state.lock().unwrap().function_lookups_denied = true;
     }
 
     pub fn recover(&self, api: &'static str) {
@@ -144,9 +150,18 @@ impl MetricsApi for FakeApi {
             .unwrap_or_default())
     }
 
-    async fn get_function(&self, name: &str) -> Result<Option<Fields>, Error> {
+    async fn get_function(&self, name: &str) -> Result<Option<Fields>, LookupError> {
         let (delay, result) = {
-            let state = self.call("get_function")?;
+            let state = self.call("get_function").map_err(|error| LookupError {
+                error,
+                transient: true,
+            })?;
+            if state.function_lookups_denied {
+                return Err(LookupError {
+                    error: "AccessDeniedException".into(),
+                    transient: false,
+                });
+            }
             (
                 state.delays.get("get_function").copied(),
                 state.function.get(name).cloned(),
