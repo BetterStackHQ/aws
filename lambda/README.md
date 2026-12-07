@@ -45,7 +45,7 @@ Environment variables (set via CloudFormation):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CACHE_TTL_MINUTES` | `10` | How long to cache tags/properties before refreshing |
+| `CACHE_TTL_MINUTES` | `10` | How long to cache tags/properties before refreshing. Lambda function properties are cached for at least 60 minutes |
 | `ACCOUNT_ID` | (required) | AWS account ID for ARN construction |
 | `AWS_REGION` | `us-east-1` | AWS region (auto-set by Lambda runtime) |
 | `DEBUG` | `false` | Enable verbose logging |

@@ -26,6 +26,9 @@ const ERROR_TTL: Duration = Duration::from_secs(60);
 const TRANSIENT_ERRORS_IN_A_ROW: u32 = 3;
 /// Time budget per Firehose invocation for uncached Lambda `GetFunction` lookups.
 const FUNCTION_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
+/// The properties of a Lambda function change only when it is deployed, and every refresh costs a
+/// `GetFunction` call. They are cached for at least this long.
+const FUNCTION_TTL: Duration = Duration::from_secs(3600);
 /// A Lambda function that no metric has named for this long is removed from the cache.
 /// A function with a metric every few hours keeps its properties while its refresh fails.
 const UNUSED_FOR: Duration = Duration::from_secs(24 * 3600);
@@ -415,10 +418,15 @@ impl MetricsEnrichment {
             self.config
                 .log(format!("Fetching Lambda function properties for {name}"));
             match api.get_function(name).await {
-                // A function that does not exist is cached empty
-                Ok(properties) => self.functions.insert(
+                Ok(Some(properties)) => self.functions.insert(
                     name.clone(),
-                    properties.unwrap_or_default(),
+                    properties,
+                    Instant::now() + spread(self.config.cache_ttl.max(FUNCTION_TTL), name),
+                ),
+                // A function that does not exist is cached empty, and looked up again sooner
+                Ok(None) => self.functions.insert(
+                    name.clone(),
+                    Fields::new(),
                     Instant::now() + spread(self.config.cache_ttl, name),
                 ),
                 Err(e) => {
@@ -1104,7 +1112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caches_function_properties_for_the_cache_ttl_and_up_to_a_fifth_more() {
+    async fn caches_function_properties_for_an_hour_and_up_to_a_fifth_more() {
         let api = FakeApi::default();
         api.function("my-function", fields(&[("Runtime", "provided.al2023")]));
         let mut enrichment = MetricsEnrichment::new(test_config());
@@ -1115,7 +1123,26 @@ mod tests {
 
         let left = enrichment.functions.entries["my-function"].expires - Instant::now();
         assert!(
-            left > Duration::from_secs(595) && left <= Duration::from_secs(720),
+            left > Duration::from_secs(3595) && left <= Duration::from_secs(4320),
+            "{left:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn caches_function_properties_for_a_cache_ttl_of_over_an_hour() {
+        let api = FakeApi::default();
+        api.function("my-function", fields(&[("Runtime", "provided.al2023")]));
+        let mut config = test_config();
+        config.cache_ttl = Duration::from_secs(7200);
+        let mut enrichment = MetricsEnrichment::new(config);
+
+        enrichment
+            .prefetch_functions(&api, &["my-function".to_string()])
+            .await;
+
+        let left = enrichment.functions.entries["my-function"].expires - Instant::now();
+        assert!(
+            left > Duration::from_secs(7195) && left <= Duration::from_secs(8640),
             "{left:?}"
         );
     }
