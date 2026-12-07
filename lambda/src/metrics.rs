@@ -26,6 +26,9 @@ const ERROR_TTL: Duration = Duration::from_secs(60);
 const TRANSIENT_ERRORS_IN_A_ROW: u32 = 3;
 /// Time budget per Firehose invocation for uncached Lambda `GetFunction` lookups.
 const FUNCTION_LOOKUP_BUDGET: Duration = Duration::from_secs(30);
+/// A Lambda function that no metric has named for this long is removed from the cache.
+/// A function with a metric every few hours keeps its properties while its refresh fails.
+const UNUSED_FOR: Duration = Duration::from_secs(24 * 3600);
 
 /// Each call returns `(resource id, properties)` pairs. `id: None` lists every running instance,
 /// in-use volume or DB instance; `Some` looks up that one resource.
@@ -84,6 +87,8 @@ struct FunctionEntry {
     expires: Instant,
     /// When the last lookup failed, `None` after a lookup that succeeded.
     failed: Option<Instant>,
+    /// When a metric last named the function.
+    used: Instant,
 }
 
 impl FunctionCache {
@@ -104,6 +109,19 @@ impl FunctionCache {
         self.entries.get(name)?.failed
     }
 
+    /// Notes that metrics name these functions now, and removes every function that no metric has
+    /// named for `UNUSED_FOR`.
+    fn evict_unused(&mut self, names: &[String]) {
+        let now = Instant::now();
+        for name in names {
+            if let Some(entry) = self.entries.get_mut(name) {
+                entry.used = now;
+            }
+        }
+        self.entries
+            .retain(|_, entry| entry.used + UNUSED_FOR > now);
+    }
+
     pub fn insert(&mut self, name: String, properties: Fields, expires: Instant) {
         self.entries.insert(
             name,
@@ -111,6 +129,7 @@ impl FunctionCache {
                 properties,
                 expires,
                 failed: None,
+                used: Instant::now(),
             },
         );
     }
@@ -124,6 +143,7 @@ impl FunctionCache {
                 properties: Fields::new(),
                 expires,
                 failed: None,
+                used: Instant::now(),
             });
         entry.expires = expires;
         entry.failed = Some(Instant::now());
@@ -376,6 +396,7 @@ impl MetricsEnrichment {
     /// an error that can pass. The functions left keep what the cache has, and a later invocation
     /// looks them up.
     pub async fn prefetch_functions(&mut self, api: &impl MetricsApi, names: &[String]) {
+        self.functions.evict_unused(names);
         let mut due: Vec<&String> = names
             .iter()
             .filter(|name| !self.functions.fresh(name))
@@ -685,6 +706,7 @@ mod tests {
         for entry in enrichment.functions.entries.values_mut() {
             entry.expires -= time;
             entry.failed = entry.failed.map(|failed| failed - time);
+            entry.used -= time;
         }
     }
 
@@ -1000,6 +1022,85 @@ mod tests {
         );
         enrichment.prefetch_functions(&api, &names).await;
         assert_eq!(api.calls("get_function"), 1);
+    }
+
+    #[tokio::test]
+    async fn removes_a_function_that_no_metric_named_for_a_day() {
+        let api = FakeApi::default();
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let properties = fields(&[("Runtime", "provided.al2023")]);
+        for (name, seconds_ago) in [
+            ("idle", 86_401),
+            ("idle-for-less", 86_300),
+            ("active", 86_401),
+        ] {
+            enrichment.functions.insert(
+                name.to_string(),
+                properties.clone(),
+                Instant::now() + Duration::from_secs(600),
+            );
+            enrichment.functions.entries.get_mut(name).unwrap().used =
+                Instant::now() - Duration::from_secs(seconds_ago);
+        }
+
+        enrichment
+            .prefetch_functions(&api, &["active".to_string()])
+            .await;
+
+        assert_eq!(enrichment.functions.properties("idle"), None);
+        assert_eq!(
+            enrichment.functions.properties("idle-for-less"),
+            Some(&properties)
+        );
+        assert_eq!(enrichment.functions.properties("active"), Some(&properties));
+    }
+
+    #[tokio::test]
+    async fn keeps_the_properties_of_a_function_with_a_metric_every_two_hours() {
+        let api = FakeApi::default();
+        api.function("every-two-hours", fields(&[("Runtime", "nodejs22.x")]));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let names = ["every-two-hours".to_string()];
+        enrichment.prefetch_functions(&api, &names).await;
+        api.fail("get_function");
+
+        // Two hours of invocations a minute apart, none with a metric of the function
+        for _ in 0..120 {
+            pass(&mut enrichment, Duration::from_secs(60));
+            enrichment.prefetch_functions(&api, &[]).await;
+        }
+        enrichment.prefetch_functions(&api, &names).await;
+
+        assert_eq!(api.calls("get_function"), 2);
+        assert_eq!(
+            enrichment.functions.properties("every-two-hours"),
+            Some(&fields(&[("Runtime", "nodejs22.x")]))
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_the_properties_of_a_function_whose_refresh_fails_for_hours() {
+        let api = FakeApi::default();
+        api.fail("get_function");
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        enrichment.functions.insert(
+            "my-function".to_string(),
+            fields(&[("Runtime", "provided.al2023")]),
+            Instant::now() - Duration::from_secs(1),
+        );
+        let names = ["my-function".to_string()];
+
+        // An invocation every minute for two hours, and no lookup succeeds
+        for _ in 0..120 {
+            enrichment.prefetch_functions(&api, &names).await;
+            pass(&mut enrichment, Duration::from_secs(60));
+        }
+
+        assert_eq!(api.calls("get_function"), 120);
+        assert_eq!(
+            enrichment.functions.properties("my-function"),
+            Some(&fields(&[("Runtime", "provided.al2023")]))
+        );
     }
 
     #[tokio::test]
