@@ -1,7 +1,10 @@
 //! The AWS SDK behind `TagApi` and `MetricsApi`, and the properties kept for each resource type.
 
+use std::time::Duration;
+
 use aws_config::SdkConfig;
 use aws_sdk_ec2::types::{Filter, Instance, Volume};
+use aws_sdk_lambda::config::timeout::TimeoutConfig;
 use aws_sdk_lambda::types::FunctionConfiguration;
 use aws_sdk_rds::types::DbInstance;
 use serde_json::Value;
@@ -53,6 +56,11 @@ impl TagApi for Tagging {
     }
 }
 
+/// A call to the Lambda API that takes longer has failed, its retries included. The time for the
+/// function listing and lookups of an invocation is checked only between calls, so this is what
+/// stops a call that stalls.
+const LAMBDA_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct Clients {
     tagging: Tagging,
     ec2: aws_sdk_ec2::Client,
@@ -62,11 +70,18 @@ pub struct Clients {
 
 impl Clients {
     pub fn new(sdk: &SdkConfig) -> Self {
+        let lambda = aws_sdk_lambda::config::Builder::from(sdk)
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .operation_timeout(LAMBDA_CALL_TIMEOUT)
+                    .build(),
+            )
+            .build();
         Self {
             tagging: Tagging::new(sdk),
             ec2: aws_sdk_ec2::Client::new(sdk),
             rds: aws_sdk_rds::Client::new(sdk),
-            lambda: aws_sdk_lambda::Client::new(sdk),
+            lambda: aws_sdk_lambda::Client::from_conf(lambda),
         }
     }
 }
@@ -364,6 +379,18 @@ mod tests {
             json(rds_instance_properties(&db)),
             r#"{"DBInstanceClass":"db.t3.medium","Engine":"postgres","EngineVersion":"14.9","AvailabilityZone":"us-east-1a","MultiAZ":false,"StorageType":"gp2","AllocatedStorage":100}"#
         );
+    }
+
+    #[test]
+    fn sets_the_timeout_of_a_lambda_api_call_to_30_seconds() {
+        let sdk = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .build();
+
+        let clients = Clients::new(&sdk);
+
+        let timeouts = clients.lambda.config().timeout_config().unwrap();
+        assert_eq!(timeouts.operation_timeout(), Some(Duration::from_secs(30)));
     }
 
     #[test]
