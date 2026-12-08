@@ -2,7 +2,7 @@
 //! measure. Each Firehose record is newline-delimited JSON, one metric per line. Tags come from the
 //! Resource Groups Tagging API; properties (instance type, engine, runtime, ...) for EC2, EBS, RDS
 //! and Lambda come from bulk listings cached in memory, with one-off lookups for resources the
-//! listing missed.
+//! listing missed. The listing of Lambda functions is read in steps, see `functions`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -14,11 +14,16 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::firehose::{Event, InputRecord, OutputRecord, Response};
+use crate::functions::FunctionCache;
 use crate::tags::{TagApi, TagCache, add_tags, unique};
 use crate::{Error, Fields};
 
 /// After a listing fails it is not retried for this long, to avoid a retry storm.
-const ERROR_TTL: Duration = Duration::from_secs(60);
+pub(crate) const ERROR_TTL: Duration = Duration::from_secs(60);
+
+/// One page of the listing of Lambda functions as `(name, properties)` pairs, and the marker of
+/// the next page. The last page has no marker.
+pub type FunctionPage = (Vec<(String, Fields)>, Option<String>);
 
 /// Each call returns `(resource id, properties)` pairs. `id: None` lists every running instance,
 /// in-use volume or DB instance; `Some` looks up that one resource.
@@ -35,7 +40,11 @@ pub trait MetricsApi: TagApi {
         &self,
         id: Option<&str>,
     ) -> impl Future<Output = Result<Vec<(String, Fields)>, Error>> + Send;
-    fn list_functions(&self) -> impl Future<Output = Result<Vec<(String, Fields)>, Error>> + Send;
+    /// `marker: None` asks for the first page.
+    fn list_functions(
+        &self,
+        marker: Option<&str>,
+    ) -> impl Future<Output = Result<FunctionPage, Error>> + Send;
     fn get_function(&self, name: &str) -> impl Future<Output = Result<Fields, Error>> + Send;
 }
 
@@ -60,7 +69,7 @@ pub struct MetricsEnrichment {
     pub instances: PropertyCache,
     pub volumes: PropertyCache,
     pub db_instances: PropertyCache,
-    pub functions: PropertyCache,
+    pub functions: FunctionCache,
 }
 
 enum Decoded {
@@ -79,7 +88,7 @@ impl MetricsEnrichment {
             instances: PropertyCache::default(),
             volumes: PropertyCache::default(),
             db_instances: PropertyCache::default(),
-            functions: PropertyCache::default(),
+            functions: FunctionCache::default(),
         }
     }
 
@@ -99,6 +108,16 @@ impl MetricsEnrichment {
         self.config
             .log(format!("Fetching tags for {} unique ARNs", arns.len()));
         self.tags.prefetch(api, &arns, &self.config).await;
+
+        let has_function_metrics = decoded.iter().any(|d| match d {
+            Decoded::Enrich { metrics, .. } => metrics
+                .iter()
+                .any(|(metric, _)| function_name(metric).is_some()),
+            Decoded::Done(_) => false,
+        });
+        if has_function_metrics {
+            self.functions.list(api, &self.config).await;
+        }
 
         let mut records = Vec::with_capacity(decoded.len());
         for d in decoded {
@@ -171,6 +190,8 @@ impl MetricsEnrichment {
         }
     }
 
+    /// The properties of the resource of `metric`. Those of a Lambda function come from the listing
+    /// that `handle` reads once for the batch, and a function without them is looked up.
     pub async fn properties_for_metric(
         &mut self,
         api: &impl MetricsApi,
@@ -207,10 +228,9 @@ impl MetricsEnrichment {
                 self.db_instances.items.get(&id).cloned()
             }
             "AWS/Lambda" => {
-                let name = dimension("FunctionName")?;
-                self.load_functions(api).await;
-                self.backfill_function(api, &name).await;
-                self.functions.items.get(&name).cloned()
+                let name = function_name(metric)?;
+                self.functions.backfill(api, &self.config, name).await;
+                self.functions.get(name).cloned()
             }
             _ => None,
         }
@@ -259,17 +279,6 @@ impl MetricsEnrichment {
         .await;
     }
 
-    pub async fn load_functions(&mut self, api: &impl MetricsApi) {
-        let config = self.config.clone();
-        load(
-            &mut self.functions,
-            &config,
-            "Lambda functions",
-            api.list_functions(),
-        )
-        .await;
-    }
-
     pub async fn backfill_instance(&mut self, api: &impl MetricsApi, id: &str) {
         let config = self.config.clone();
         backfill(&mut self.instances, &config, id, |id| {
@@ -290,14 +299,6 @@ impl MetricsEnrichment {
         let config = self.config.clone();
         backfill(&mut self.db_instances, &config, id, |id| {
             api.describe_db_instances(Some(id))
-        })
-        .await;
-    }
-
-    pub async fn backfill_function(&mut self, api: &impl MetricsApi, name: &str) {
-        let config = self.config.clone();
-        backfill(&mut self.functions, &config, name, |name| async move {
-            Ok(vec![(name.to_string(), api.get_function(name).await?)])
         })
         .await;
     }
@@ -345,6 +346,14 @@ where
             cache.items.insert(id.to_string(), Fields::new());
         }
     }
+}
+
+/// The function an `AWS/Lambda` metric measures. A metric of the whole account has none.
+fn function_name(metric: &Fields) -> Option<&str> {
+    if metric.get("namespace").and_then(Value::as_str) != Some("AWS/Lambda") {
+        return None;
+    }
+    metric.get("dimensions")?.get("FunctionName")?.as_str()
 }
 
 /// The ARN of the resource a metric measures, from the dimension its namespace uses.
@@ -520,21 +529,168 @@ mod tests {
         assert_eq!(api.calls("describe_instances"), 0);
     }
 
+    /// One record with an `Invocations` metric of each function.
+    fn function_metrics(functions: &[&str]) -> Event {
+        let lines: String = functions
+            .iter()
+            .map(|name| {
+                let metric = json!({ "namespace": "AWS/Lambda", "metric_name": "Invocations", "dimensions": { "FunctionName": name } });
+                format!("{metric}\n")
+            })
+            .collect();
+        Event {
+            records: vec![InputRecord {
+                record_id: "1".to_string(),
+                data: BASE64.encode(lines),
+            }],
+        }
+    }
+
     #[tokio::test]
-    async fn backfills_a_function_the_listing_missed() {
+    async fn adds_the_properties_of_a_listed_function_and_of_one_the_listing_missed() {
         let api = FakeApi::default();
-        api.function("my-function", fields(&[("Runtime", "provided.al2023")]));
+        api.function_pages(vec![vec![(
+            "listed".to_string(),
+            fields(&[("Runtime", "ruby3.4")]),
+        )]]);
+        api.function("created-later", fields(&[("Runtime", "provided.al2023")]));
         let mut enrichment = MetricsEnrichment::new(test_config());
 
-        let properties = enrichment
-            .properties_for_metric(
+        let response = enrichment
+            .handle(
                 &api,
-                &metric(json!({ "namespace": "AWS/Lambda", "dimensions": { "FunctionName": "my-function" } })),
+                function_metrics(&["listed", "created-later", "deleted"]),
             )
             .await;
 
-        assert_eq!(properties, Some(fields(&[("Runtime", "provided.al2023")])));
+        assert_eq!(
+            String::from_utf8(BASE64.decode(&response.records[0].data).unwrap()).unwrap(),
+            concat!(
+                r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"listed"},"properties":{"Runtime":"ruby3.4"}}"#,
+                "\n",
+                r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"created-later"},"properties":{"Runtime":"provided.al2023"}}"#,
+                "\n",
+                r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"deleted"}}"#,
+                "\n"
+            )
+        );
         assert_eq!(api.calls("list_functions"), 1);
+        assert_eq!(api.calls("get_function"), 2);
+    }
+
+    #[tokio::test]
+    async fn does_not_list_functions_for_a_lambda_metric_of_the_whole_account() {
+        let api = FakeApi::default();
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let line =
+            r#"{"namespace":"AWS/Lambda","metric_name":"ConcurrentExecutions","dimensions":{}}"#;
+        let event = Event {
+            records: vec![InputRecord {
+                record_id: "1".to_string(),
+                data: BASE64.encode(line),
+            }],
+        };
+
+        enrichment.handle(&api, event).await;
+
+        assert_eq!(api.calls("list_functions"), 0);
+    }
+
+    #[tokio::test]
+    async fn does_not_list_functions_for_a_function_name_in_another_namespace() {
+        let api = FakeApi::default();
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let line =
+            r#"{"namespace":"MyApp","metric_name":"Jobs","dimensions":{"FunctionName":"worker"}}"#;
+        let event = Event {
+            records: vec![InputRecord {
+                record_id: "1".to_string(),
+                data: BASE64.encode(line),
+            }],
+        };
+
+        enrichment.handle(&api, event).await;
+
+        assert_eq!(api.calls("list_functions"), 0);
+        assert_eq!(api.calls("get_function"), 0);
+    }
+
+    #[tokio::test]
+    async fn lists_functions_for_a_lambda_metric_that_is_not_the_first_of_the_batch() {
+        let api = FakeApi::default();
+        api.function_pages(vec![vec![(
+            "listed".to_string(),
+            fields(&[("Runtime", "ruby3.4")]),
+        )]]);
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let sqs = r#"{"namespace":"AWS/SQS","metric_name":"NumberOfMessagesSent","dimensions":{"QueueName":"jobs"}}"#;
+        let lambda = r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"listed"}}"#;
+        let event = Event {
+            records: vec![
+                InputRecord {
+                    record_id: "1".to_string(),
+                    data: BASE64.encode(sqs),
+                },
+                InputRecord {
+                    record_id: "2".to_string(),
+                    data: BASE64.encode(format!("{sqs}\n{lambda}\n")),
+                },
+            ],
+        };
+
+        let response = enrichment.handle(&api, event).await;
+
+        assert_eq!(
+            String::from_utf8(BASE64.decode(&response.records[1].data).unwrap()).unwrap(),
+            concat!(
+                r#"{"namespace":"AWS/SQS","metric_name":"NumberOfMessagesSent","dimensions":{"QueueName":"jobs"}}"#,
+                "\n",
+                r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"listed"},"properties":{"Runtime":"ruby3.4"}}"#,
+                "\n"
+            )
+        );
+        assert_eq!(api.calls("list_functions"), 1);
+        assert_eq!(api.calls("get_function"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reads_the_function_listing_once_for_a_batch_with_function_metrics_in_two_records() {
+        let api = FakeApi::default();
+        api.function_pages(vec![vec![], vec![], vec![]]);
+        api.delay("list_functions", Duration::from_secs(60));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let lambda = r#"{"namespace":"AWS/Lambda","metric_name":"Invocations","dimensions":{"FunctionName":"a"}}"#;
+        let record = |id: &str| InputRecord {
+            record_id: id.to_string(),
+            data: BASE64.encode(lambda),
+        };
+        let event = Event {
+            records: vec![record("1"), record("2")],
+        };
+
+        enrichment.handle(&api, event).await;
+
+        // A page takes the 60 seconds of the first listing, so one invocation reads one page
+        assert_eq!(api.pages_asked(), [0]);
+        assert_eq!(api.calls("get_function"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_the_function_lookups_of_a_batch_after_60_seconds() {
+        let api = FakeApi::default();
+        api.fail("list_functions");
+        api.delay("get_function", Duration::from_secs(25));
+        let mut enrichment = MetricsEnrichment::new(test_config());
+        let started = tokio::time::Instant::now();
+
+        enrichment
+            .handle(&api, function_metrics(&["a", "b", "c", "d"]))
+            .await;
+
+        // The lookups start at 0, 25 and 50 seconds. The fourth one would start at 75 seconds.
+        assert_eq!(api.calls("list_functions"), 1);
+        assert_eq!(api.calls("get_function"), 3);
+        assert_eq!(started.elapsed(), Duration::from_secs(75));
     }
 
     #[tokio::test]
@@ -691,5 +847,6 @@ mod tests {
             )
         );
         assert_eq!(response.records[1], OutputRecord::unchanged(&blank));
+        assert_eq!(api.calls("list_functions"), 0);
     }
 }

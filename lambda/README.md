@@ -45,7 +45,7 @@ Environment variables (set via CloudFormation):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CACHE_TTL_MINUTES` | `10` | How long to cache tags/properties before refreshing |
+| `CACHE_TTL_MINUTES` | `10` | How long to cache tags/properties before refreshing. The listing of Lambda functions is read at most once an hour |
 | `ACCOUNT_ID` | (required) | AWS account ID for ARN construction |
 | `AWS_REGION` | `us-east-1` | AWS region (auto-set by Lambda runtime) |
 | `DEBUG` | `false` | Enable verbose logging |
@@ -67,7 +67,7 @@ Both functions:
 
 ## Local Development
 
-The crate is `lambda/`: `src/logs.rs` and `src/metrics.rs` hold each function's logic, `src/tags.rs` the shared tag cache, `src/aws.rs` the AWS SDK calls, and `src/bin/` the two Lambda entry points.
+The crate is `lambda/`: `src/logs.rs` and `src/metrics.rs` hold each function's logic, `src/functions.rs` the listing of Lambda functions for the metrics, `src/tags.rs` the shared tag cache, `src/aws.rs` the AWS SDK calls, and `src/bin/` the two Lambda entry points.
 
 ### Running Tests
 
@@ -76,7 +76,7 @@ cd lambda
 cargo test
 ```
 
-The tests replace the AWS APIs with an in-memory fake (`src/fake.rs`), so they need no credentials.
+The tests replace the AWS APIs with an in-memory fake (`src/fake.rs`) or a local HTTP server, so they need no credentials.
 
 ### Building the zips
 
