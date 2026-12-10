@@ -13,6 +13,7 @@ Description: Better Stack AI SRE - a read-only role Better Stack assumes to inve
 #   - Better Stack's source identity values start with bs-, and always will.
 #   - The deny policies better-stack-ai-sre-deny-data-<8 hex> and better-stack-ai-sre-deny-stored-data-<8 hex> keep
 #     their names and stay attached to the role in both settings.
+#   - A resource keeps its logical ID and its type.
 # The "latest" copy of this file is fetched when the console opens a setup link and again when the stack is created,
 # so a release that renamed or removed a parameter a link passes, or added one without a default, would fail creates.
 # cloudformation/ai-sre/contract.json records these fields and CI (cloudformation/ai-sre/test/) checks every change

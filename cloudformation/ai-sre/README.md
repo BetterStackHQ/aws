@@ -171,6 +171,7 @@ Better Stack, setup links already sent, stacks updated in place and roles rebuil
 - Better Stack's role session names start with `BetterStackAiSre-`.
 - Better Stack's source identity values start with `bs-`, and always will.
 - The deny policies `better-stack-ai-sre-deny-data-<8 hex>` and `better-stack-ai-sre-deny-stored-data-<8 hex>` keep their names and stay attached to the role in both settings.
+- A resource keeps its logical ID and its type.
 
 [`contract.json`](contract.json) records these fields. On every pull request, CI lints the template with cfn-lint, checks it against the contract (`test/check_contract.py`), and runs the unit tests. They check the expectations in `test/simulate_policy.py`, every read the role must allow and every read it must deny in each setting, against the template's own policies:
 
