@@ -58,3 +58,23 @@ jobs:
       - name: Test the contract check, the policy simulator's expectations and the restricted reads check
         working-directory: cloudformation/ai-sre/test
         run: python -m unittest -v
+
+      - name: Test the update check
+        working-directory: cloudformation/full/test
+        run: python -m unittest -v
+
+      # Compares the full template and its list of retired logical IDs with the base branch's. A base branch without
+      # the list has an empty one.
+      - name: A stack deployed from the base branch's full template can update to this one
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --depth=1 origin "$BASE_REF"
+          git show FETCH_HEAD:cloudformation/full/better-stack-full.yaml > "$RUNNER_TEMP/base-template.yaml"
+          BASE_RETIRED=()
+          if git cat-file -e FETCH_HEAD:cloudformation/full/retired-logical-ids.txt 2>/dev/null; then
+            git show FETCH_HEAD:cloudformation/full/retired-logical-ids.txt > "$RUNNER_TEMP/base-retired.txt"
+            BASE_RETIRED=(--base-retired "$RUNNER_TEMP/base-retired.txt")
+          fi
+          python cloudformation/full/test/check_update.py --base-template "$RUNNER_TEMP/base-template.yaml" "${BASE_RETIRED[@]}"

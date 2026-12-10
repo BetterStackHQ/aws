@@ -6,8 +6,9 @@ is not recorded in the contract yet, a recorded parameter's type, default, patte
 RoleName expression or the ExternalId pattern change, the version tag key changes, the trust is no longer the two
 recorded statements (sts:AssumeRole with the external ID and the callers' path conditions; sts:SetSourceIdentity with
 the callers' path and a source identity starting bs-), a deny policy of the stack is renamed, removed or not attached
-to the role in both settings, the role's logical ID or the IntegrationRoleArn output go, or the Release mapping loses
-the line the Release workflow stamps.
+to the role in both settings, the role's logical ID or the IntegrationRoleArn output go, a resource is not recorded in
+the contract yet, a recorded resource goes or changes its type, or the Release mapping loses the line the Release
+workflow stamps.
 
 A change to any of these is a change of contract: make it on purpose, in contract.json, in the same pull request.
 
@@ -183,6 +184,26 @@ def check_stack_policies(template, contract):
     return errors
 
 
+def check_resources(template, contract):
+    """Every resource is in the contract: the role, a deny policy, or an entry of resources with its type."""
+    errors = []
+    resources = template.get("Resources", {})
+    recorded = contract.get("resources", {})
+    known = {contract["role_logical_id"], *contract.get("stack_policies", {}), *recorded}
+    for logical_id in resources:
+        if logical_id not in known:
+            errors.append(f"resource {logical_id} is not recorded in contract.json: add it to resources there, with its type")
+    for logical_id, resource_type in recorded.items():
+        if logical_id not in resources:
+            errors.append(f"resource {logical_id} ({resource_type}) was removed or renamed")
+        elif resources[logical_id].get("Type") != resource_type:
+            errors.append(
+                f"resource {logical_id} changed its type to {resources[logical_id].get('Type')}, the contract records "
+                f"{resource_type}: CloudFormation refuses to update a stack that holds it"
+            )
+    return errors
+
+
 def check_outputs_and_stamp(template, text, contract):
     errors = []
     for name in contract["outputs"]:
@@ -198,6 +219,7 @@ def check(template, text, contract):
         check_parameters(template, contract)
         + check_role(template, contract)
         + check_stack_policies(template, contract)
+        + check_resources(template, contract)
         + check_outputs_and_stamp(template, text, contract)
     )
 
