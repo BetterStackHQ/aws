@@ -646,7 +646,11 @@ Resources:
   # DeletionPolicy: Retain here means CloudFormation does not send a Delete to the
   # Lambda on stack teardown - the bucket persists anyway (it isn't a CFN-managed
   # resource), and this keeps stack deletion from depending on the Lambda.
-  FirehoseBackupBucket:
+  # The logical ID is not FirehoseBackupBucket, which stacks from before July 2026 hold as an AWS::S3::Bucket:
+  # CloudFormation refuses to change the type of a resource. Under this logical ID an update adopts the bucket and
+  # drops the old resource from the stack, and its DeletionPolicy: Retain keeps the bucket. The same goes for
+  # CloudTrailManagedBucket.
+  FirehoseBackupManagedBucket:
     Type: Custom::S3Bucket
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
@@ -855,7 +859,7 @@ Resources:
             - ShouldCreateGlobalResources
             - !GetAtt FirehoseRole.Arn
             - !Sub 'arn:aws:iam::${AWS::AccountId}:role/better-stack-firehose-role'
-          BucketARN: !GetAtt FirehoseBackupBucket.Arn
+          BucketARN: !GetAtt FirehoseBackupManagedBucket.Arn
           Prefix: 'metrics/failed/'
           ErrorOutputPrefix: 'metrics/errors/'
           BufferingHints:
@@ -915,7 +919,7 @@ Resources:
             - ShouldCreateGlobalResources
             - !GetAtt FirehoseRole.Arn
             - !Sub 'arn:aws:iam::${AWS::AccountId}:role/better-stack-firehose-role'
-          BucketARN: !GetAtt FirehoseBackupBucket.Arn
+          BucketARN: !GetAtt FirehoseBackupManagedBucket.Arn
           Prefix: 'logs/failed/'
           ErrorOutputPrefix: 'logs/errors/'
           BufferingHints:
@@ -977,9 +981,9 @@ Resources:
   # CloudTrail is multi-region by default, so only created in first region deployment
   # =============================================================================
 
-  # Created-or-adopted via the bucket-manager Lambda (see FirehoseBackupBucket)
+  # Created-or-adopted via the bucket-manager Lambda (see FirehoseBackupManagedBucket)
   # so a delete/redeploy cycle re-uses the existing bucket.
-  CloudTrailBucket:
+  CloudTrailManagedBucket:
     Type: Custom::S3Bucket
     Condition: ShouldCreateCloudTrail
     DeletionPolicy: Retain
@@ -997,7 +1001,7 @@ Resources:
     Type: AWS::S3::BucketPolicy
     Condition: ShouldCreateCloudTrail
     Properties:
-      Bucket: !Ref CloudTrailBucket
+      Bucket: !Ref CloudTrailManagedBucket
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -1006,7 +1010,7 @@ Resources:
             Principal:
               Service: cloudtrail.amazonaws.com
             Action: s3:GetBucketAcl
-            Resource: !GetAtt CloudTrailBucket.Arn
+            Resource: !GetAtt CloudTrailManagedBucket.Arn
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
@@ -1015,7 +1019,7 @@ Resources:
             Principal:
               Service: cloudtrail.amazonaws.com
             Action: s3:PutObject
-            Resource: !Sub '${CloudTrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Resource: !Sub '${CloudTrailManagedBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
             Condition:
               StringEquals:
                 s3:x-amz-acl: bucket-owner-full-control
@@ -1065,7 +1069,7 @@ Resources:
       - CloudTrailBucketPolicy
     Properties:
       TrailName: !Sub 'better-stack-trail'
-      S3BucketName: !Ref CloudTrailBucket
+      S3BucketName: !Ref CloudTrailManagedBucket
       IsMultiRegionTrail: true
       IncludeGlobalServiceEvents: true
       EnableLogFileValidation: true
