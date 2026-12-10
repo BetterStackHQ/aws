@@ -143,31 +143,23 @@ impl MetricsApi for Clients {
         Ok(db_instances)
     }
 
-    async fn list_functions(&self) -> Result<Vec<(String, Fields)>, Error> {
-        let mut pages = self.lambda.list_functions().into_paginator().send();
-        let mut functions = Vec::new();
-        while let Some(page) = pages.next().await {
-            for function in page.map_err(sdk_error!(aws_sdk_lambda))?.functions() {
-                if let Some(name) = function.function_name() {
-                    functions.push((name.to_string(), lambda_function_properties(function)));
-                }
+    async fn get_function(&self, name: &str) -> Result<Option<Fields>, Error> {
+        match self.lambda.get_function().function_name(name).send().await {
+            Ok(output) => Ok(Some(
+                output
+                    .configuration()
+                    .map(lambda_function_properties)
+                    .unwrap_or_default(),
+            )),
+            Err(err)
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_resource_not_found_exception()) =>
+            {
+                Ok(None)
             }
+            Err(err) => Err(sdk_error!(aws_sdk_lambda)(err)),
         }
-        Ok(functions)
-    }
-
-    async fn get_function(&self, name: &str) -> Result<Fields, Error> {
-        let output = self
-            .lambda
-            .get_function()
-            .function_name(name)
-            .send()
-            .await
-            .map_err(sdk_error!(aws_sdk_lambda))?;
-        Ok(output
-            .configuration()
-            .map(lambda_function_properties)
-            .unwrap_or_default())
     }
 }
 
