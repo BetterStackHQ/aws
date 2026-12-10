@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Checks that a stack deployed from the base branch's better-stack-full.yaml can update to this checkout's template.
+"""Checks that a stack deployed from the base better-stack-full.yaml can update to this checkout's template. The base is
+the base branch's template in a pull request, and the previous release's template when a release is cut.
 
 Fails when:
 - a resource keeps its logical ID and changes its type (CloudFormation refuses the update),
@@ -12,10 +13,13 @@ Fails when:
 - retired-logical-ids.txt is not the base branch's list plus the logical IDs this change removes,
 - a retired logical ID is back in the template (a stack from before the removal holds another resource under it).
 
-The check compares two neighbouring versions only. The retired list carries the removals across versions, so the list
-must be exact: a removal adds its logical ID in the same pull request, and nothing else changes the list.
+The check compares two versions only. The retired list carries the removals across versions, so the list must be
+exact: a removal adds its logical ID in the same pull request, and nothing else changes the list.
 
-Usage: check_update.py --base-template BASE [--base-retired BASE_LIST] [TEMPLATE] [--retired LIST]
+Between two releases a resource can come and go, so its logical ID is in the list and in neither template. With
+--base-is-release the check accepts such an entry.
+
+Usage: check_update.py --base-template BASE [--base-retired BASE_LIST] [--base-is-release] [TEMPLATE] [--retired LIST]
 """
 
 import argparse
@@ -108,7 +112,7 @@ def check_outputs(base, head):
     return errors
 
 
-def check_retired(base, head, base_retired, head_retired):
+def check_retired(base, head, base_retired, head_retired, base_is_release=False):
     errors = []
     base_ids, head_ids = set(base["Resources"]), set(head["Resources"])
     removed = base_ids - head_ids
@@ -117,7 +121,7 @@ def check_retired(base, head, base_retired, head_retired):
             errors.append(f"{logical_id} is removed from the template: add it to {RETIRED_NAME}.")
         else:
             errors.append(f"{logical_id} is gone from {RETIRED_NAME}: a retired logical ID stays retired.")
-    for logical_id in sorted(head_retired - removed - base_retired):
+    for logical_id in sorted(set() if base_is_release else head_retired - removed - base_retired):
         errors.append(f"{logical_id} is new in {RETIRED_NAME}, but this change removes no resource with that logical "
                       f"ID from the template.")
     for logical_id in sorted((head_retired | base_retired) & head_ids):
@@ -126,9 +130,9 @@ def check_retired(base, head, base_retired, head_retired):
     return errors
 
 
-def check(base, head, base_retired, head_retired):
+def check(base, head, base_retired, head_retired, base_is_release=False):
     return (check_resources(base, head) + check_parameters(base, head) + check_outputs(base, head)
-            + check_retired(base, head, base_retired, head_retired))
+            + check_retired(base, head, base_retired, head_retired, base_is_release))
 
 
 def main(argv=None):
@@ -136,7 +140,9 @@ def main(argv=None):
     parser.add_argument("template", nargs="?", default=DEFAULT_TEMPLATE)
     parser.add_argument("--retired", default=DEFAULT_RETIRED)
     parser.add_argument("--base-template", required=True)
-    parser.add_argument("--base-retired", help="the base branch's list; leave out when the base branch has none")
+    parser.add_argument("--base-retired", help="the base's list; leave out when the base has none")
+    parser.add_argument("--base-is-release", action="store_true",
+                        help="the base is the previous release: accept a retired logical ID that its template lacks")
     args = parser.parse_args(argv)
 
     if not os.path.exists(args.retired):
@@ -144,7 +150,7 @@ def main(argv=None):
         return 1
     base_retired = read_retired(args.base_retired) if args.base_retired else set()
     errors = check(cfn_yaml.load(args.base_template), cfn_yaml.load(args.template), base_retired,
-                   read_retired(args.retired))
+                   read_retired(args.retired), args.base_is_release)
     for error in errors:
         print(f"FAIL: {error}")
     if errors:

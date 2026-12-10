@@ -2,6 +2,7 @@ name: Release
 
 # Bumps the version, tags main and publishes the GitHub Release: the two Lambda zips, the two templates
 # (better-stack-full.yaml and better-stack-ai-sre.yaml) with the version stamped in, and SHA256SUMS. Deploying the release to the S3 buckets is the deploy recipe's job.
+# Nothing is tagged when a stack of the previous release cannot update to the full template of this one.
 
 on:
   workflow_dispatch:
@@ -51,6 +52,24 @@ jobs:
           echo "VERSION=$MAJOR.$MINOR.$PATCH" >> "$GITHUB_ENV"
           echo "PREVIOUS_TAG=$LAST" >> "$GITHUB_ENV"
           echo "${LAST:-no release yet} -> v$MAJOR.$MINOR.$PATCH"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      # Customers update a stack of the previous release to this one. The pull request check compares a change with its
+      # base branch only, and a push to main skips it, so the whole step from release to release is checked here.
+      - name: A stack deployed from the previous release can update to this one
+        if: ${{ env.PREVIOUS_TAG != '' }}
+        run: |
+          pip install --quiet pyyaml==6.0.3
+          git show "$PREVIOUS_TAG:cloudformation/full/better-stack-full.yaml" > "$RUNNER_TEMP/previous-template.yaml"
+          PREVIOUS_RETIRED=()
+          if git cat-file -e "$PREVIOUS_TAG:cloudformation/full/retired-logical-ids.txt" 2>/dev/null; then
+            git show "$PREVIOUS_TAG:cloudformation/full/retired-logical-ids.txt" > "$RUNNER_TEMP/previous-retired.txt"
+            PREVIOUS_RETIRED=(--base-retired "$RUNNER_TEMP/previous-retired.txt")
+          fi
+          python cloudformation/full/test/check_update.py --base-template "$RUNNER_TEMP/previous-template.yaml" "${PREVIOUS_RETIRED[@]}" --base-is-release
 
       - name: Build the Lambda zips
         run: lambda/build.sh
