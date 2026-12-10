@@ -347,6 +347,7 @@ Resources:
                   - s3:PutEncryptionConfiguration
                   - s3:PutBucketPublicAccessBlock
                   - s3:PutLifecycleConfiguration
+                  - s3:GetBucketTagging
                   - s3:PutBucketTagging
                 Resource:
                   - !Sub 'arn:aws:s3:::better-stack-firehose-${AWS::AccountId}-*'
@@ -563,7 +564,7 @@ Resources:
           def send(event, context, status, data, physical_id):
               body = json.dumps({
                   'Status': status,
-                  'Reason': 'See CloudWatch Log Stream: ' + context.log_stream_name,
+                  'Reason': (data.get('Error', '') + ' See CloudWatch Log Stream: ' + context.log_stream_name).strip(),
                   'PhysicalResourceId': physical_id,
                   'StackId': event['StackId'],
                   'RequestId': event['RequestId'],
@@ -626,9 +627,15 @@ Resources:
                       )
                       tags = props.get('Tags', [])
                       if tags:
+                          # A bucket that CloudFormation created has aws: tags, and S3 refuses a tag set without them.
+                          try:
+                              old = s3.get_bucket_tagging(Bucket=bucket)['TagSet']
+                          except s3.exceptions.ClientError:
+                              old = []  # No tags, or a role from before it could read them.
                           s3.put_bucket_tagging(
                               Bucket=bucket,
-                              Tagging={'TagSet': [{'Key': t['Key'], 'Value': t['Value']} for t in tags]},
+                              Tagging={'TagSet': [t for t in old if t['Key'].startswith('aws:')]
+                                       + [{'Key': t['Key'], 'Value': t['Value']} for t in tags]},
                           )
                   # Delete is a deliberate no-op: buckets are retained across stack deletion.
                   send(event, context, 'SUCCESS',
