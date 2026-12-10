@@ -43,8 +43,9 @@ def template(text):
     return yaml.load(text, Loader=cfn_yaml.CfnLoader)
 
 
-def errors(head_text, head_retired=(), base_retired=(), base_text=BASE):
-    return check_update.check(template(base_text), template(head_text), set(base_retired), set(head_retired))
+def errors(head_text, head_retired=(), base_retired=(), base_text=BASE, base_is_release=False):
+    return check_update.check(template(base_text), template(head_text), set(base_retired), set(head_retired),
+                              base_is_release)
 
 
 class ResourceChanges(unittest.TestCase):
@@ -138,6 +139,16 @@ class RetiredList(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("The retired logical ID Manager is back in the template", found[0])
 
+    def test_since_a_release_an_entry_for_a_resource_that_came_and_went_passes(self):
+        self.assertEqual(errors(BASE, head_retired=["Never"], base_is_release=True), [])
+
+    def test_since_a_release_the_other_list_rules_hold(self):
+        found = errors(self.WITHOUT_MANAGER, base_retired=["Old"], head_retired=["Role"], base_is_release=True)
+        self.assertEqual(found, ["Manager is removed from the template: add it to retired-logical-ids.txt.",
+                                 "Old is gone from retired-logical-ids.txt: a retired logical ID stays retired.",
+                                 "The retired logical ID Role is back in the template: a stack from before its removal "
+                                 "holds another resource under it. Use a new logical ID."])
+
     def test_the_list_skips_comments_and_empty_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "retired.txt")
@@ -166,6 +177,15 @@ class CommandLine(unittest.TestCase):
             code, out = self.run_main("--base-template", check_update.DEFAULT_TEMPLATE, "--retired", retired)
         self.assertEqual(code, 1)
         self.assertIn("FAIL: Old is new in retired-logical-ids.txt", out)
+
+    def test_base_is_release_accepts_an_entry_that_the_release_template_lacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            retired = os.path.join(tmp, "retired.txt")
+            with open(retired, "w", encoding="utf-8") as f:
+                f.write("Old\n")
+            code, out = self.run_main("--base-template", check_update.DEFAULT_TEMPLATE, "--retired", retired,
+                                      "--base-is-release")
+        self.assertEqual((code, out), (0, "OK: a stack deployed from the base template can update to this template\n"))
 
     def test_a_missing_list_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
