@@ -2,3 +2,5 @@
 # A stack deployed from an older template still holds a resource under each of them, so none may come back.
 # cloudformation/full/test/check_update.py keeps this list exact: a pull request that removes a resource from the
 # template adds its logical ID here, and nothing else changes the list.
+CloudTrailBucket
+FirehoseBackupBucket
