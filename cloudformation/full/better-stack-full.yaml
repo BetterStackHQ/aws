@@ -627,15 +627,17 @@ Resources:
                       )
                       tags = props.get('Tags', [])
                       if tags:
-                          # A bucket that CloudFormation created has aws: tags, and S3 refuses a tag set without them.
+                          # The bucket keeps its other tags: the customer's own, and the aws: tags of a bucket that
+                          # CloudFormation created. S3 refuses a tag set without those.
                           try:
                               old = s3.get_bucket_tagging(Bucket=bucket)['TagSet']
                           except s3.exceptions.ClientError:
                               old = []  # No tags, or a role from before it could read them.
+                          own = [{'Key': t['Key'], 'Value': t['Value']} for t in tags]
+                          keys = [t['Key'] for t in own]
                           s3.put_bucket_tagging(
                               Bucket=bucket,
-                              Tagging={'TagSet': [t for t in old if t['Key'].startswith('aws:')]
-                                       + [{'Key': t['Key'], 'Value': t['Value']} for t in tags]},
+                              Tagging={'TagSet': [t for t in old if t['Key'] not in keys] + own},
                           )
                   # Delete is a deliberate no-op: buckets are retained across stack deletion.
                   send(event, context, 'SUCCESS',

@@ -113,6 +113,13 @@ class BucketManagerTest(unittest.TestCase):
         self.assertEqual("SUCCESS", response["Status"])
         self.assertEqual(SYSTEM_TAGS + OWN_TAGS, s3.tags)
 
+    def test_adopts_a_bucket_and_keeps_the_tags_that_the_customer_added(self):
+        customer_tags = [{"Key": "CostCenter", "Value": "42"}, {"Key": "Owner", "Value": "platform"}]
+        s3 = FakeS3(exists=True, tags=SYSTEM_TAGS + customer_tags + [{"Key": "Solution", "Value": "Old"}])
+        response = run(s3)
+        self.assertEqual("SUCCESS", response["Status"])
+        self.assertEqual(SYSTEM_TAGS + customer_tags + OWN_TAGS, s3.tags)
+
     def test_adopts_a_bucket_of_its_own_with_a_role_that_cannot_read_tags(self):
         s3 = FakeS3(exists=True, tags=[{"Key": "Solution", "Value": "Old"}], may_read_tags=False)
         response = run(s3)
