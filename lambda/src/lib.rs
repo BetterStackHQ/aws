@@ -5,6 +5,7 @@
 pub mod aws;
 pub mod config;
 pub mod firehose;
+pub mod functions;
 pub mod logs;
 pub mod metrics;
 pub mod tags;

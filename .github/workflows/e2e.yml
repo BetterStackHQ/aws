@@ -519,6 +519,46 @@ jobs:
           { echo; echo "❌ $FAILURE"; } >> out/summary.md
           exit 1
 
+      # The metric stream forwards AWS/Lambda metrics too, but which functions report within a run is up to CloudWatch,
+      # and the read-back does not look at their properties. This step hands the metrics Lambda a Firehose batch of its
+      # own: a metric of two of the stack's Lambdas, whose properties differ, and a metric of a function that does not
+      # exist. The answer comes back to this step, so nothing is delivered to Better Stack. The step invokes the metrics
+      # Lambda itself, so it runs after the check that the invocations by Firehose wrote into the log group.
+      - name: "[Test] The metrics Lambda adds the properties of a Lambda function"
+        run: |
+          fail() { echo "::error::$1"; { echo; echo "❌ $1"; } >> out/summary.md; exit 1; }
+          for fn in better-stack-metrics better-stack-bucket-manager e2e-no-such-function; do
+            jq -nc --arg fn "$fn" '{namespace: "AWS/Lambda", metric_name: "Invocations", dimensions: {FunctionName: $fn}}'
+          done > lambda_metrics.ndjson
+          jq -nc --arg data "$(base64 -w0 lambda_metrics.ndjson)" '{records: [{recordId: "e2e", data: $data}]}' > lambda_event.json
+          # The CLI waits longer than the 120 s timeout of the Lambda, so it never invokes a second time.
+          ERROR=$(aws lambda invoke --function-name better-stack-metrics --cli-read-timeout 130 --payload fileb://lambda_event.json lambda_response.json --query FunctionError --output text) \
+            || fail "The metrics Lambda could not be invoked with a batch of AWS/Lambda metrics"
+          [ "$ERROR" = None ] || fail "The metrics Lambda failed on a batch of AWS/Lambda metrics: $(head -c 300 lambda_response.json)"
+          jq -e '.records | length == 1 and .[0].recordId == "e2e" and .[0].result == "Ok"' lambda_response.json >/dev/null \
+            || fail "The metrics Lambda did not answer with the one record it got, marked Ok: $(head -c 300 lambda_response.json)"
+          jq -r '.records[0].data' lambda_response.json | base64 -d > lambda_enriched.ndjson || fail "The record the metrics Lambda answered with is not base64"
+          cat lambda_enriched.ndjson; echo
+          # Without what the Lambda adds, the answer must be the three metrics as they were sent, one on each line.
+          ANSWERED=$(jq -cR 'fromjson | {namespace, metric_name, dimensions}' lambda_enriched.ndjson) || fail "The metrics Lambda did not answer with one JSON object on each line"
+          [ "$ANSWERED" = "$(cat lambda_metrics.ndjson)" ] || fail "The metrics Lambda answered with other metrics than the three it got: $ANSWERED"
+          # The properties the metric of a function got, null when it got none.
+          added() { jq -scS --arg fn "$1" 'map(select(.dimensions.FunctionName == $fn))[0].properties' lambda_enriched.ndjson; }
+          for fn in better-stack-metrics better-stack-bucket-manager; do
+            # The function as AWS has it, whichever template the run deployed.
+            CONFIGURATION=$(aws lambda get-function --function-name "$fn" --output json \
+              --query 'Configuration.{Runtime: Runtime, MemorySize: MemorySize, Timeout: Timeout, Architecture: Architectures[0], PackageType: PackageType}') \
+              || fail "Could not read the configuration of $fn"
+            EXPECTED=$(jq -cS . <<<"$CONFIGURATION")
+            ACTUAL=$(added "$fn")
+            [ "$ACTUAL" = "$EXPECTED" ] || fail "The metric of $fn got the properties $ACTUAL, expected $EXPECTED"
+          done
+          [ "$(added better-stack-metrics)" != "$(added better-stack-bucket-manager)" ] \
+            || fail "better-stack-metrics and better-stack-bucket-manager have the same properties, so they do not show which function a metric got its properties from"
+          ACTUAL=$(added e2e-no-such-function)
+          [ "$ACTUAL" = null ] || fail "The metric of a function that does not exist got the properties $ACTUAL"
+          echo "better-stack-metrics and better-stack-bucket-manager each got their own properties, the function that does not exist got none"
+
       # What the tag enrichment Lambdas cost: every invocation's REPORT line (duration, memory, the cold start's init).
       - name: "[Report] Lambda invocation reports"
         if: ${{ always() }}

@@ -1,12 +1,15 @@
 //! The AWS SDK behind `TagApi` and `MetricsApi`, and the properties kept for each resource type.
 
+use std::time::Duration;
+
 use aws_config::SdkConfig;
 use aws_sdk_ec2::types::{Filter, Instance, Volume};
+use aws_sdk_lambda::config::timeout::TimeoutConfig;
 use aws_sdk_lambda::types::FunctionConfiguration;
 use aws_sdk_rds::types::DbInstance;
 use serde_json::Value;
 
-use crate::metrics::MetricsApi;
+use crate::metrics::{FunctionPage, MetricsApi};
 use crate::tags::TagApi;
 use crate::{Error, Fields};
 
@@ -53,6 +56,11 @@ impl TagApi for Tagging {
     }
 }
 
+/// A call to the Lambda API that takes longer has failed, its retries included. The time for the
+/// function listing and lookups of an invocation is checked only between calls, so this is what
+/// stops a call that stalls.
+const LAMBDA_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct Clients {
     tagging: Tagging,
     ec2: aws_sdk_ec2::Client,
@@ -62,11 +70,18 @@ pub struct Clients {
 
 impl Clients {
     pub fn new(sdk: &SdkConfig) -> Self {
+        let lambda = aws_sdk_lambda::config::Builder::from(sdk)
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .operation_timeout(LAMBDA_CALL_TIMEOUT)
+                    .build(),
+            )
+            .build();
         Self {
             tagging: Tagging::new(sdk),
             ec2: aws_sdk_ec2::Client::new(sdk),
             rds: aws_sdk_rds::Client::new(sdk),
-            lambda: aws_sdk_lambda::Client::new(sdk),
+            lambda: aws_sdk_lambda::Client::from_conf(lambda),
         }
     }
 }
@@ -143,17 +158,23 @@ impl MetricsApi for Clients {
         Ok(db_instances)
     }
 
-    async fn list_functions(&self) -> Result<Vec<(String, Fields)>, Error> {
-        let mut pages = self.lambda.list_functions().into_paginator().send();
-        let mut functions = Vec::new();
-        while let Some(page) = pages.next().await {
-            for function in page.map_err(sdk_error!(aws_sdk_lambda))?.functions() {
-                if let Some(name) = function.function_name() {
-                    functions.push((name.to_string(), lambda_function_properties(function)));
-                }
-            }
-        }
-        Ok(functions)
+    async fn list_functions(&self, marker: Option<&str>) -> Result<FunctionPage, Error> {
+        let page = self
+            .lambda
+            .list_functions()
+            .set_marker(marker.map(String::from))
+            .send()
+            .await
+            .map_err(sdk_error!(aws_sdk_lambda))?;
+        let functions = page
+            .functions()
+            .iter()
+            .filter_map(|function| {
+                let name = function.function_name()?.to_string();
+                Some((name, lambda_function_properties(function)))
+            })
+            .collect();
+        Ok((functions, next_marker(marker, page.next_marker())))
     }
 
     async fn get_function(&self, name: &str) -> Result<Fields, Error> {
@@ -169,6 +190,13 @@ impl MetricsApi for Clients {
             .map(lambda_function_properties)
             .unwrap_or_default())
     }
+}
+
+/// The marker of the page after the one asked for with `asked`. No marker, an empty one or the
+/// same one again ends the listing, as in the paginator of the SDK.
+fn next_marker(asked: Option<&str>, next: Option<&str>) -> Option<String> {
+    next.filter(|next| !next.is_empty() && Some(*next) != asked)
+        .map(String::from)
 }
 
 fn properties<const N: usize>(pairs: [(&str, Value); N]) -> Fields {
@@ -257,9 +285,15 @@ pub fn lambda_function_properties(function: &FunctionConfiguration) -> Fields {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use aws_config::{BehaviorVersion, Region};
     use aws_sdk_ec2::types::{
         ArchitectureValues, InstanceLifecycleType, InstanceType, Placement, VolumeType,
     };
+    use aws_sdk_lambda::config::{Credentials, SharedCredentialsProvider};
     use aws_sdk_lambda::types::{Architecture, PackageType, Runtime};
 
     use super::*;
@@ -344,6 +378,133 @@ mod tests {
         assert_eq!(
             json(rds_instance_properties(&db)),
             r#"{"DBInstanceClass":"db.t3.medium","Engine":"postgres","EngineVersion":"14.9","AvailabilityZone":"us-east-1a","MultiAZ":false,"StorageType":"gp2","AllocatedStorage":100}"#
+        );
+    }
+
+    #[test]
+    fn sets_the_timeout_of_a_lambda_api_call_to_30_seconds() {
+        let sdk = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .build();
+
+        let clients = Clients::new(&sdk);
+
+        let timeouts = clients.lambda.config().timeout_config().unwrap();
+        assert_eq!(timeouts.operation_timeout(), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn ends_a_listing_without_a_new_marker() {
+        assert_eq!(next_marker(None, Some("b")), Some("b".to_string()));
+        assert_eq!(next_marker(Some("a"), Some("b")), Some("b".to_string()));
+        assert_eq!(next_marker(Some("a"), None), None);
+        assert_eq!(next_marker(Some("a"), Some("")), None);
+        assert_eq!(next_marker(Some("a"), Some("a")), None);
+    }
+
+    /// Answers like the Lambda API and returns its URL. A `ListFunctions` request without a
+    /// marker gets the first of two pages with one function each. The request line of each
+    /// request goes to `requests`.
+    fn serve_function_pages(requests: Arc<Mutex<Vec<String>>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0, "the request ended before its last header");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let line = request.lines().next().unwrap().to_string();
+                let body = if line.contains("Marker=second-page") {
+                    r#"{"Functions":[{"FunctionName":"second","Runtime":"python3.12"}]}"#
+                } else if line.contains("Marker=same-page") {
+                    r#"{"Functions":[],"NextMarker":"same-page"}"#
+                } else if line.contains("Marker=empty-marker") {
+                    r#"{"Functions":[],"NextMarker":""}"#
+                } else if line.contains("/functions/my-function") {
+                    r#"{"Configuration":{"FunctionName":"my-function","Runtime":"ruby3.4","MemorySize":512,"Timeout":30,"Architectures":["arm64"],"PackageType":"Zip"}}"#
+                } else {
+                    r#"{"Functions":[{"FunctionName":"first","Runtime":"ruby3.4"}],"NextMarker":"second-page"}"#
+                };
+                requests.lock().unwrap().push(line);
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        url
+    }
+
+    fn clients_of(url: String) -> Clients {
+        let sdk = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+                "AKIDEXAMPLE",
+                "secret",
+                None,
+                None,
+                "test",
+            )))
+            .endpoint_url(url)
+            .build();
+        Clients::new(&sdk)
+    }
+
+    #[tokio::test]
+    async fn asks_for_the_page_of_a_marker_and_returns_the_marker_of_the_next_page() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let clients = clients_of(serve_function_pages(requests.clone()));
+
+        let (first, marker) = clients.list_functions(None).await.unwrap();
+        let (second, end) = clients.list_functions(marker.as_deref()).await.unwrap();
+
+        assert_eq!(first[0].0, "first");
+        assert_eq!(marker.as_deref(), Some("second-page"));
+        assert_eq!(second[0].0, "second");
+        assert_eq!(second[0].1["Runtime"], "python3.12");
+        assert_eq!(end, None);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "GET /2015-03-31/functions HTTP/1.1",
+                "GET /2015-03-31/functions?Marker=second-page HTTP/1.1"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ends_the_listing_at_a_page_with_the_same_marker_or_an_empty_one() {
+        let clients = clients_of(serve_function_pages(Arc::default()));
+
+        let (_, after_the_same) = clients.list_functions(Some("same-page")).await.unwrap();
+        let (_, after_an_empty) = clients.list_functions(Some("empty-marker")).await.unwrap();
+
+        assert_eq!(after_the_same, None);
+        assert_eq!(after_an_empty, None);
+    }
+
+    #[tokio::test]
+    async fn looks_up_the_properties_of_one_function() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let clients = clients_of(serve_function_pages(requests.clone()));
+
+        let properties = clients.get_function("my-function").await.unwrap();
+
+        assert_eq!(
+            json(properties),
+            r#"{"Runtime":"ruby3.4","MemorySize":512,"Timeout":30,"Architecture":"arm64","PackageType":"Zip"}"#
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            ["GET /2015-03-31/functions/my-function HTTP/1.1"]
         );
     }
 
