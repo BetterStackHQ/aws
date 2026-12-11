@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -15,6 +16,13 @@ LAST_PARAMETER = """  PermissionsBoundaryArn:
     Type: String
     Description: Optional. A permissions boundary your organization requires on new roles.
     Default: ''
+"""
+
+EXTRA_RESOURCE = """
+  AiSreAuditLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 7
 """
 
 ASSUME_STATEMENT_START = "          - Sid: AssumeWithExternalId\n"
@@ -62,15 +70,23 @@ def replace(old, new):
     return TEMPLATE.replace(old, new)
 
 
-def run(text):
-    """check_contract's exit code and output on a copy of the template holding TEXT."""
+def run(text, resources=None):
+    """check_contract's exit code and output on a copy of the template holding TEXT, with RESOURCES in the contract."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "better-stack-ai-sre.yaml")
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
+        argv = [path]
+        if resources is not None:
+            with open(check_contract.DEFAULT_CONTRACT, encoding="utf-8") as f:
+                contract = json.load(f)
+            contract["resources"] = resources
+            with open(os.path.join(tmp, "contract.json"), "w", encoding="utf-8") as f:
+                json.dump(contract, f)
+            argv += ["--contract", os.path.join(tmp, "contract.json")]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = check_contract.main([path])
+            code = check_contract.main(argv)
         return code, out.getvalue()
 
 
@@ -215,6 +231,26 @@ class ContractTest(unittest.TestCase):
         start = TEMPLATE.index("  AiSreDenyStoredDataPolicy:\n")
         end = TEMPLATE.index("\nOutputs:\n")
         self.assertFails(TEMPLATE[:start] + TEMPLATE[end:], "resource AiSreDenyStoredDataPolicy (AWS::IAM::ManagedPolicy) is missing")
+
+    def test_a_resource_the_contract_does_not_record_fails(self):
+        self.assertFails(
+            replace("\nOutputs:\n", EXTRA_RESOURCE + "\nOutputs:\n"),
+            "resource AiSreAuditLogGroup is not recorded in contract.json",
+        )
+
+    def test_a_recorded_resource_passes(self):
+        code, out = run(replace("\nOutputs:\n", EXTRA_RESOURCE + "\nOutputs:\n"), resources={"AiSreAuditLogGroup": "AWS::Logs::LogGroup"})
+        self.assertEqual(code, 0, out)
+
+    def test_a_recorded_resource_that_changes_its_type_fails(self):
+        code, out = run(replace("\nOutputs:\n", EXTRA_RESOURCE + "\nOutputs:\n"), resources={"AiSreAuditLogGroup": "AWS::S3::Bucket"})
+        self.assertEqual(code, 1, out)
+        self.assertIn("resource AiSreAuditLogGroup changed its type to AWS::Logs::LogGroup, the contract records AWS::S3::Bucket", out)
+
+    def test_a_recorded_resource_that_goes_fails(self):
+        code, out = run(TEMPLATE, resources={"AiSreAuditLogGroup": "AWS::Logs::LogGroup"})
+        self.assertEqual(code, 1, out)
+        self.assertIn("resource AiSreAuditLogGroup (AWS::Logs::LogGroup) was removed or renamed", out)
 
     def test_a_template_release_yml_cannot_stamp_fails(self):
         self.assertFails(
