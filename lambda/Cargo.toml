@@ -25,7 +25,11 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 # preserve_order keeps the keys of a record in the order they arrived, with the added ones last
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+# The tests of the function listing move the clock of tokio by hand
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 lto = true

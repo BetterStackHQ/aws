@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::Value;
+use tokio::time::sleep;
 
-use crate::metrics::MetricsApi;
+use crate::metrics::{FunctionPage, MetricsApi};
 use crate::tags::TagApi;
 use crate::{Error, Fields};
 
@@ -16,7 +18,9 @@ pub fn fields(pairs: &[(&str, &str)]) -> Fields {
         .collect()
 }
 
-/// Every API answers empty until a test sets a response; `fail` makes one return an error.
+/// Every API answers empty until a test sets a response; `fail` makes one return an error, and
+/// `delay` makes each call of `list_functions` or `get_function` take that long on the clock of
+/// tokio.
 #[derive(Default)]
 pub struct FakeApi {
     state: Mutex<State>,
@@ -29,9 +33,13 @@ struct State {
     instances: HashMap<Option<String>, Vec<(String, Fields)>>,
     volumes: HashMap<Option<String>, Vec<(String, Fields)>>,
     db_instances: HashMap<Option<String>, Vec<(String, Fields)>>,
-    functions: Vec<(String, Fields)>,
+    /// The pages of the function listing. The marker of a page is its index.
+    function_pages: Vec<Vec<(String, Fields)>>,
+    /// The index of each page `list_functions` was asked for, in the order of the calls.
+    pages_asked: Vec<usize>,
     function: HashMap<String, Fields>,
     failing: HashSet<&'static str>,
+    delays: HashMap<&'static str, Duration>,
     calls: HashMap<&'static str, usize>,
 }
 
@@ -60,6 +68,14 @@ impl FakeApi {
             .insert(id.map(String::from), volumes);
     }
 
+    pub fn function_pages(&self, pages: Vec<Vec<(String, Fields)>>) {
+        self.state.lock().unwrap().function_pages = pages;
+    }
+
+    pub fn pages_asked(&self) -> Vec<usize> {
+        self.state.lock().unwrap().pages_asked.clone()
+    }
+
     pub fn function(&self, name: &str, properties: Fields) {
         self.state
             .lock()
@@ -72,6 +88,14 @@ impl FakeApi {
         self.state.lock().unwrap().failing.insert(api);
     }
 
+    pub fn recover(&self, api: &'static str) {
+        self.state.lock().unwrap().failing.remove(api);
+    }
+
+    pub fn delay(&self, api: &'static str, delay: Duration) {
+        self.state.lock().unwrap().delays.insert(api, delay);
+    }
+
     pub fn calls(&self, api: &'static str) -> usize {
         self.state
             .lock()
@@ -80,6 +104,13 @@ impl FakeApi {
             .get(api)
             .copied()
             .unwrap_or(0)
+    }
+
+    async fn wait(&self, api: &'static str) {
+        let delay = self.state.lock().unwrap().delays.get(api).copied();
+        if let Some(delay) = delay {
+            sleep(delay).await;
+        }
     }
 
     fn call(&self, api: &'static str) -> Result<std::sync::MutexGuard<'_, State>, Error> {
@@ -135,12 +166,18 @@ impl MetricsApi for FakeApi {
             .unwrap_or_default())
     }
 
-    async fn list_functions(&self) -> Result<Vec<(String, Fields)>, Error> {
+    async fn list_functions(&self, marker: Option<&str>) -> Result<FunctionPage, Error> {
+        self.wait("list_functions").await;
+        let index = marker.map_or(0, |marker| marker.parse().unwrap());
+        self.state.lock().unwrap().pages_asked.push(index);
         let state = self.call("list_functions")?;
-        Ok(state.functions.clone())
+        let page = state.function_pages.get(index).cloned().unwrap_or_default();
+        let next = (index + 1 < state.function_pages.len()).then(|| (index + 1).to_string());
+        Ok((page, next))
     }
 
     async fn get_function(&self, name: &str) -> Result<Fields, Error> {
+        self.wait("get_function").await;
         let state = self.call("get_function")?;
         state
             .function
