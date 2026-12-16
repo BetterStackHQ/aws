@@ -78,3 +78,12 @@ jobs:
             BASE_RETIRED=(--base-retired "$RUNNER_TEMP/base-retired.txt")
           fi
           python cloudformation/full/test/check_update.py --base-template "$RUNNER_TEMP/base-template.yaml" "${BASE_RETIRED[@]}"
+
+  dashboards:
+    name: Dashboard check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Unit tests of the dashboard check
+        run: ruby .github/actions/verify-dashboards/run_test.rb
