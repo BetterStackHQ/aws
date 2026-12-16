@@ -559,6 +559,21 @@ jobs:
           [ "$ACTUAL" = null ] || fail "The metric of a function that does not exist got the properties $ACTUAL"
           echo "better-stack-metrics and better-stack-bucket-manager each got their own properties, the function that does not exist got none"
 
+      # The metric stream also forwards what AWS measured about the stack's own Lambdas and Firehose streams, which is what
+      # these two dashboards show. CloudWatch publishes it a few minutes late.
+      - name: "[Test] The AWS Lambda and AWS Firehose dashboards have data"
+        uses: ./.github/actions/verify-dashboards
+        with:
+          api-token: ${{ secrets.TEST_TEAM_TELEMETRY_API }}
+          source-id: ${{ env.SOURCE_ID }}
+          out: out/dashboards
+          deadline-seconds: 900
+          dashboards: |
+            [
+              {"id": 628991, "name": "AWS Lambda"},
+              {"id": 1059188, "name": "AWS Firehose"}
+            ]
+
       # What the tag enrichment Lambdas cost: every invocation's REPORT line (duration, memory, the cold start's init).
       - name: "[Report] Lambda invocation reports"
         if: ${{ always() }}
@@ -581,9 +596,10 @@ jobs:
           if [ -f out/summary.md ]; then
             cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
             # The Linear issue names the job and links the run, so it gets the summary without its heading, and the
-            # cleanup only when that left something behind. Without a summary it gets the job's errors instead.
+            # dashboards and the cleanup only when something is wrong there. Without a summary it gets the job's errors instead.
             mkdir -p report
             tail -n +3 out/summary.md > report/summary.md
+            grep -q '❌' out/dashboards/summary.md 2>/dev/null && { echo; cat out/dashboards/summary.md; } >> report/summary.md
             grep -q '❌' out/cleanup.md 2>/dev/null && { echo; cat out/cleanup.md; } >> report/summary.md
           else
             # The read-back writes the summary however it ends, so a step before it failed (or the job was cancelled).
