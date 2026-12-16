@@ -570,7 +570,10 @@ jobs:
           deadline-seconds: 900
           dashboards: |
             [
-              {"id": 628991, "name": "AWS Lambda"},
+              {"id": 628991, "name": "AWS Lambda", "may_be_empty": {
+                "Concurrency utilization by function": "the stack's Lambdas have no provisioned concurrency",
+                "Provisioned concurrency by function": "the stack's Lambdas have no provisioned concurrency"
+              }},
               {"id": 1059188, "name": "AWS Firehose"}
             ]
 
