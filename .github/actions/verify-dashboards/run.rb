@@ -30,6 +30,8 @@ module VerifyDashboards
   IN_OPERATOR = /\bIN\s*\z/i
   # Columns that say where a value belongs. A row with nothing else in it draws nothing.
   AXIS_COLUMNS = %w[time series].freeze
+  # The text a chart shows in place of its values, such as how to set up what it needs.
+  HINT_COLUMN = 'show_error'
   TEXT_ONLY = 'static_text'
 
   class Failure < StandardError; end
@@ -47,6 +49,9 @@ module VerifyDashboards
       when :data then data.size
       when :empty
         return "no data, as expected: #{may_be_empty}" if may_be_empty
+
+        hint = rows.filter_map { _1[HINT_COLUMN] }.first
+        return "no data, the chart says \"#{hint}\"" if hint
 
         must_show && rows.any? ? "no data for #{must_show}" : 'no data'
       else "the query failed: #{note}"
@@ -105,7 +110,7 @@ module VerifyDashboards
     rows.any? do |row|
       next if series && row['series'] != series
 
-      row.any? { |column, value| !AXIS_COLUMNS.include?(column) && !value.nil? && value != '' }
+      row.any? { |column, value| !AXIS_COLUMNS.include?(column) && column != HINT_COLUMN && !value.nil? && value != '' }
     end
   end
 
@@ -175,7 +180,7 @@ module VerifyDashboards
       @charts = export.fetch('charts').flat_map { charts_of(_1, lists) }
       raise Failure, "the template #{config['id']} (#{@name}) has no charts" if @charts.empty?
 
-      @unknown = lists.transform_values { _1.keys - export['charts'].map { |chart| chart['name'] } }
+      @unknown = lists.transform_values { _1.keys - export['charts'].map { |chart| chart['name'] } - @charts.map(&:name) }
     end
 
     def warnings
@@ -196,8 +201,9 @@ module VerifyDashboards
       queries.each_with_index.map do |query, index|
         name = chart['name'].to_s.empty? ? "(unnamed #{chart['chart_type']})" : chart['name']
         name += " (query #{index + 1})" if queries.size > 1
-        Chart.new(dashboard: @name, name: name, sql: query['sql_query'], may_be_empty: lists['may_be_empty'][chart['name']],
-                  must_show: lists['must_show'][chart['name']], settings: chart['settings'] || {}, status: :error, rows: [], note: 'it did not run yet')
+        may_be_empty, must_show = lists.values_at('may_be_empty', 'must_show').map { _1[name] || _1[chart['name']] }
+        Chart.new(dashboard: @name, name: name, sql: query['sql_query'], may_be_empty: may_be_empty, must_show: must_show,
+                  settings: chart['settings'] || {}, status: :error, rows: [], note: 'it did not run yet')
       end
     end
 

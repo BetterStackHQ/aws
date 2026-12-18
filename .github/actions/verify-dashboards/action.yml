@@ -14,7 +14,8 @@ inputs:
     description: >-
       JSON array of templates, each {"id": ..., "name": ...} with an optional "may_be_empty": {"<chart name>": "<why>"}
       and an optional "must_show": {"<chart name>": "<series>"}. A chart in may_be_empty passes without data, and its
-      query must still run without an error. A chart in must_show passes only when that series has data. The id is the one of the
+      query must still run without an error. A chart in must_show passes only when that series has data. Both
+      lists also take one query of a chart that has several, as the log names it: "<chart name> (query 2)". The id is the one of the
       template's own dashboard, the one GET /api/v2/dashboards/<id>/export answers for with the token of any team.
     required: true
   out:

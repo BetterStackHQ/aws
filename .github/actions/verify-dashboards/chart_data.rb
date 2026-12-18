@@ -97,9 +97,12 @@ module VerifyDashboards
       when 'percent' then "#{digits(value * 100)} %"
       when 'B_si' then scaled(value, 1000, %w[B kB MB GB TB PB])
       when 'B_si/s' then "#{scaled(value, 1000, %w[B kB MB GB TB PB])}/s"
+      when 'kB' then scaled(value * 1000, 1000, %w[B kB MB GB TB PB])
+      when 'MB' then scaled(value * 1_000_000, 1000, %w[B kB MB GB TB PB])
       when 'B_iec' then scaled(value, 1024, %w[B KiB MiB GiB TiB PiB])
       when 's' then seconds(value)
       when 'ms' then seconds(value / 1000.0)
+      when 'ns' then seconds(value / 1e9)
       when 'rps' then "#{digits(value)} req/s"
       when 'e/s' then "#{digits(value)}/s"
       else scaled(value, 1000, ['', 'k', 'M', 'G', 'T', 'P', 'E'])
