@@ -63,6 +63,22 @@ class VerifyDashboardsTest < Minitest::Test
     assert V.data?([{ 'time' => '2026-12-15', 'series' => 'a', 'value' => 0 }])
   end
 
+  def test_a_chart_that_shows_only_a_hint_has_no_data
+    demo = dashboard([chart('Memory', 'memory'), chart('New errors', 'errors')])
+    demo.run(FakeClient.new(/memory/ => [[{ 'time' => '10:00', 'p50' => nil, 'show_error' => 'Set up your site' }], nil],
+                            /errors/ => [[{ 'show_error' => nil, 'New errors' => 4 }], nil]))
+    assert_equal ['Demo: Memory: no data, the chart says "Set up your site"'], demo.pending.map(&:text)
+  end
+
+  def test_one_query_of_a_chart_may_be_empty
+    memory = chart('Memory', 'used').tap { _1['chart_queries'] << { 'query_type' => 'sql_expression', 'sql_query' => 'swap' } }
+    demo = dashboard([memory], may_be_empty: { 'Memory (query 2)' => 'no swap here' })
+    assert_empty demo.warnings
+    demo.run(FakeClient.new({}))
+    assert_equal ['Demo: Memory (query 1): no data'], demo.pending.map(&:text)
+    assert_equal ['Memory (query 3)'], dashboard([memory], may_be_empty: { 'Memory (query 3)' => 'gone' }).warnings.map { _1[/"(.*)"/, 1] }
+  end
+
   def test_a_chart_passes_with_data_or_when_it_may_be_empty
     demo = dashboard([chart('Full', 'full'), chart('Empty', 'empty'), chart('Rare', 'rare')], may_be_empty: { 'Rare' => 'nothing fails here' })
     demo.run(FakeClient.new(/full/ => [[{ 'value' => 1 }], nil]))
@@ -218,7 +234,7 @@ class ChartDataTest < Minitest::Test
 
   def test_the_units
     { [0.1234, 'percent'] => '12.3 %', [1500, 'B_si'] => '1.5 kB', [1536, 'B_iec'] => '1.5 KiB', [2_000_000, 'B_si/s'] => '2 MB/s', [0.0123, 's'] => '12.3 ms',
-      [0.00002, 's'] => '20 µs', [250, 'ms'] => '250 ms', [0.5, 'rps'] => '0.5 req/s', [3, 'e/s'] => '3/s', [4_194_304, nil] => '4.19 M', [0.0012, nil] => '0.001' }.each do |(value, unit), text|
+      [0.00002, 's'] => '20 µs', [250, 'ms'] => '250 ms', [68_000_000, 'ns'] => '68 ms', [7930, 'MB'] => '7.93 GB', [143, 'kB'] => '143 kB', [0.5, 'rps'] => '0.5 req/s', [3, 'e/s'] => '3/s', [4_194_304, nil] => '4.19 M', [0.0012, nil] => '0.001' }.each do |(value, unit), text|
       assert_includes data([{ 'time' => 1, 'series' => 'a', 'value' => value }], 'unit' => unit).lines.last, " #{text} "
     end
   end
